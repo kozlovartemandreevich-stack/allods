@@ -95,10 +95,11 @@ var editorPresentation = displayRow{
 // layout is the one LayoutF: it sets the surface's device scale through
 // setScale, lays the surface out in its unit and answers the device size.
 func (p displayRow) layout(outsideW, outsideH float64, setScale func(float64), lay func(w, h int) (int, int)) (float64, float64) {
-	if runtime.GOOS == "js" || runtime.GOOS == "android" || runtime.GOOS == "ios" {
-		// В WebAssembly и на мобильных ОС ограничиваем внутренний буфер,
-		// чтобы интерфейс не становился микроскопическим на 3x экранах
-		// и сохранялся высокий FPS.
+	if runtime.GOOS == "js" {
+		// В WebAssembly избегаем умножения на HiDPI/Retina DPR и ограничиваем
+		// внутренний буфер ~1024px по ширине, чтобы CPU/WASM не тормозил.
+		// На нативных iOS/Android (Metal / OpenGL ES) используем полное нативное
+		// Retina-разрешение для максимальной чёткости Catmull-Rom и шрифтов.
 		w, h := outsideW, outsideH
 		if w <= 0 {
 			w = 800
@@ -106,10 +107,7 @@ func (p displayRow) layout(outsideW, outsideH float64, setScale func(float64), l
 		if h <= 0 {
 			h = 600
 		}
-		maxW := 1024.0
-		if runtime.GOOS == "android" || runtime.GOOS == "ios" {
-			maxW = 1280.0
-		}
+		const maxW = 1024.0
 		if w > maxW {
 			h = h * (maxW / w)
 			w = maxW

@@ -72,9 +72,9 @@ func (d *doubleClick) press(p image.Point, now time.Time) bool {
 	}
 	d.pair = systemclick.Fallback
 	if isMobileOS() {
-		// На сенсорном экране iPad/Android два тапа пальцем редко попадают
-		// в десктопный квадрат 4x4 px — даём комфортный допуск ±24 px и 550 мс.
-		d.pair = systemclick.Setting{Time: 550 * time.Millisecond, Width: 48, Height: 48}
+		// На Retina-экранах iPad/Android (2x-3x DPR) даём комфортный физический
+		// допуск двойного тапа пальцем (~24-30 pt) и 550 мс.
+		d.pair = systemclick.Setting{Time: 550 * time.Millisecond, Width: 96, Height: 96}
 	} else if d.read != nil {
 		d.pair = d.read()
 	}

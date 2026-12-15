@@ -75,14 +75,31 @@ func isMobileOS() bool {
 	return runtime.GOOS == "android" || runtime.GOOS == "ios"
 }
 
-// buttons располагает компактную резную панель в левом верхнем углу.
-// Вне миссии (главное меню / город / лавка) показывается только кнопка «Назад/Меню»,
-// чтобы не загромождать оригинальные экраны «Аллодов II».
+func (m *mobileTouchState) uiScale() float64 {
+	if m.winW <= 0 {
+		return 1
+	}
+	s := float64(m.winW) / 1100.0
+	if s < 1 {
+		return 1
+	}
+	if s > 2.5 {
+		return 2.5
+	}
+	return s
+}
+
+// buttons располагает компактную резную панель в левом верхнем углу с учётом Retina-масштаба.
 func (m *mobileTouchState) buttons() []touchButton {
 	if m.winW <= 0 || m.winH <= 0 {
 		return nil
 	}
-	const sz, gap, padX, padY = 40, 6, 14, 12
+	sc := m.uiScale()
+	sz := int(math.Round(40 * sc))
+	tw := int(math.Round(32 * sc))
+	gap := int(math.Round(6 * sc))
+	padX := int(math.Round(14 * sc))
+	padY := int(math.Round(12 * sc))
 	x := padX
 	y := padY
 
@@ -93,12 +110,12 @@ func (m *mobileTouchState) buttons() []touchButton {
 	}
 
 	btns := []touchButton{
-		{id: "toggle", rect: image.Rect(x, y, x+32, y+sz)},
+		{id: "toggle", rect: image.Rect(x, y, x+tw, y+sz)},
 	}
 	if !m.panelOpen {
 		return btns
 	}
-	x += 32 + gap
+	x += tw + gap
 	for _, id := range []string{"pause", "mode", "all", "inv", "magic", "menu"} {
 		btns = append(btns, touchButton{
 			id:   id,
@@ -122,7 +139,8 @@ func (m *mobileTouchState) hitButton(x, y int) (string, bool) {
 // isRightHUD проверяет, попал ли тап в правую оригинальную панель «Аллодов II»
 // (миникарта, портрет, кнопки приказов) — там всегда нужен прямой клик (LMB).
 func (m *mobileTouchState) isRightHUD(x int) bool {
-	return m.inMission && m.winW > 300 && x >= m.winW-180
+	hudW := int(math.Round(180 * m.uiScale()))
+	return m.inMission && m.winW > hudW*2 && x >= m.winW-hudW
 }
 
 func (m *mobileTouchState) setCursor(in *appInput, x, y int) {
@@ -251,7 +269,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			return
 		}
 		m.setCursor(in, cx, cy)
-		if math.Hypot(float64(cx-m.twoStartX), float64(cy-m.twoStartY)) > 10 {
+		if math.Hypot(float64(cx-m.twoStartX), float64(cy-m.twoStartY)) > 10*m.uiScale() {
 			m.twoDragging = true
 		}
 		if m.twoDragging {
@@ -358,7 +376,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 
 		// Долгое нажатие (>340мс без сдвига) -> ПКМ (идти / атаковать)
 		dist := math.Hypot(float64(m.lastX-m.startX), float64(m.lastY-m.startY))
-		if m.mode == touchModeSel && !m.longFired && dist < 14 && time.Since(m.startTime) >= 340*time.Millisecond {
+		if m.mode == touchModeSel && !m.longFired && dist < 14*m.uiScale() && time.Since(m.startTime) >= 340*time.Millisecond {
 			m.longFired = true
 			in.PrimaryReleased = true
 			in.Viewer.PrimaryDown = false
@@ -453,82 +471,76 @@ func getWhiteSubImage() *ebiten.Image {
 func drawGlyph(screen *ebiten.Image, id string, r image.Rectangle, paused bool, mode touchMode, open bool) {
 	cx := float32(r.Min.X+r.Max.X) * 0.5
 	cy := float32(r.Min.Y+r.Max.Y) * 0.5
+	s := float32(r.Dy()) / 40.0
+	if s < 1 {
+		s = 1
+	}
 	ink := allodsIconGold
 
 	switch id {
 	case "toggle":
-		// Золотой ромб-застёжка с камнем
 		if open {
-			drawTriangle(screen, cx-5, cy, cx+4, cy-6, cx+4, cy+6, ink)
+			drawTriangle(screen, cx-5*s, cy, cx+4*s, cy-6*s, cx+4*s, cy+6*s, ink)
 		} else {
-			drawTriangle(screen, cx+5, cy, cx-4, cy-6, cx-4, cy+6, ink)
+			drawTriangle(screen, cx+5*s, cy, cx-4*s, cy-6*s, cx-4*s, cy+6*s, ink)
 		}
-		vector.DrawFilledCircle(screen, cx, cy, 2, allodsAmethyst, true)
+		vector.DrawFilledCircle(screen, cx, cy, 2*s, allodsAmethyst, true)
 
 	case "pause":
 		if paused {
-			// Активная пауза включена -> сияющий золотой треугольник «Продолжить»
-			drawTriangle(screen, cx-5, cy-8, cx+8, cy, cx-5, cy+8, allodsAmberHi)
+			drawTriangle(screen, cx-5*s, cy-8*s, cx+8*s, cy, cx-5*s, cy+8*s, allodsAmberHi)
 		} else {
-			// Две кованые золотые пластины паузы
-			vector.DrawFilledRect(screen, cx-7, cy-8, 5, 16, ink, false)
-			vector.DrawFilledRect(screen, cx+2, cy-8, 5, 16, ink, false)
+			vector.DrawFilledRect(screen, cx-7*s, cy-8*s, 5*s, 16*s, ink, false)
+			vector.DrawFilledRect(screen, cx+2*s, cy-8*s, 5*s, 16*s, ink, false)
 		}
 
 	case "mode":
 		switch mode {
 		case touchModeSel:
-			// Золотая рамка выделения с уголками + ромб в центре
-			vector.StrokeRect(screen, cx-9, cy-9, 18, 18, 1.8, ink, false)
-			vector.DrawFilledCircle(screen, cx, cy, 3, ink, true)
+			vector.StrokeRect(screen, cx-9*s, cy-9*s, 18*s, 18*s, 1.8*s, ink, false)
+			vector.DrawFilledCircle(screen, cx, cy, 3*s, ink, true)
 		case touchModeGo:
-			// Кованый меч (идти / атаковать)
-			vector.StrokeLine(screen, cx-8, cy+8, cx+8, cy-8, 3.0, allodsRubyHi, true)
-			vector.StrokeLine(screen, cx-6, cy+1, cx-1, cy+6, 2.5, ink, true)
-			vector.DrawFilledCircle(screen, cx-8, cy+8, 2.4, ink, true)
+			vector.StrokeLine(screen, cx-8*s, cy+8*s, cx+8*s, cy-8*s, 3.0*s, allodsRubyHi, true)
+			vector.StrokeLine(screen, cx-6*s, cy+1*s, cx-1*s, cy+6*s, 2.5*s, ink, true)
+			vector.DrawFilledCircle(screen, cx-8*s, cy+8*s, 2.4*s, ink, true)
 		case touchModeCam:
-			// Роза ветров (камера)
-			vector.StrokeLine(screen, cx-9, cy, cx+9, cy, 2.0, allodsSapphHi, true)
-			vector.StrokeLine(screen, cx, cy-9, cx, cy+9, 2.0, allodsSapphHi, true)
-			drawTriangle(screen, cx, cy-11, cx-3.5, cy-6, cx+3.5, cy-6, allodsSapphHi)
-			drawTriangle(screen, cx, cy+11, cx-3.5, cy+6, cx+3.5, cy+6, allodsSapphHi)
-			drawTriangle(screen, cx-11, cy, cx-6, cy-3.5, cx-6, cy+3.5, allodsSapphHi)
-			drawTriangle(screen, cx+11, cy, cx+6, cy-3.5, cx+6, cy+3.5, allodsSapphHi)
+			vector.StrokeLine(screen, cx-9*s, cy, cx+9*s, cy, 2.0*s, allodsSapphHi, true)
+			vector.StrokeLine(screen, cx, cy-9*s, cx, cy+9*s, 2.0*s, allodsSapphHi, true)
+			drawTriangle(screen, cx, cy-11*s, cx-3.5*s, cy-6*s, cx+3.5*s, cy-6*s, allodsSapphHi)
+			drawTriangle(screen, cx, cy+11*s, cx-3.5*s, cy+6*s, cx+3.5*s, cy+6*s, allodsSapphHi)
+			drawTriangle(screen, cx-11*s, cy, cx-6*s, cy-3.5*s, cx-6*s, cy+3.5*s, allodsSapphHi)
+			drawTriangle(screen, cx+11*s, cy, cx+6*s, cy-3.5*s, cx+6*s, cy+3.5*s, allodsSapphHi)
 		}
 
 	case "all":
-		// Отряд (три золотых силуэта / щита)
 		for _, dx := range []float32{-8, 0, 8} {
 			dy := float32(2)
 			if dx == 0 {
 				dy = -1
 			}
-			vector.DrawFilledCircle(screen, cx+dx, cy-5+dy, 3.0, ink, true)
-			vector.DrawFilledRect(screen, cx+dx-3, cy-1+dy, 6, 8, ink, false)
+			vector.DrawFilledCircle(screen, cx+dx*s, cy+(-5+dy)*s, 3.0*s, ink, true)
+			vector.DrawFilledRect(screen, cx+(dx-3)*s, cy+(-1+dy)*s, 6*s, 8*s, ink, false)
 		}
 
 	case "inv":
-		// Котомка / мешок с золотой завязкой
-		vector.DrawFilledCircle(screen, cx, cy+3, 8.5, ink, true)
-		vector.DrawFilledRect(screen, cx-4.5, cy-8, 9, 4, ink, false)
-		vector.StrokeLine(screen, cx-6, cy-4, cx+6, cy-4, 2.2, allodsInnerDark, false)
-		vector.DrawFilledCircle(screen, cx, cy+3, 3.0, allodsObsidian, true)
+		vector.DrawFilledCircle(screen, cx, cy+3*s, 8.5*s, ink, true)
+		vector.DrawFilledRect(screen, cx-4.5*s, cy-8*s, 9*s, 4*s, ink, false)
+		vector.StrokeLine(screen, cx-6*s, cy-4*s, cx+6*s, cy-4*s, 2.2*s, allodsInnerDark, false)
+		vector.DrawFilledCircle(screen, cx, cy+3*s, 3.0*s, allodsObsidian, true)
 
 	case "magic":
-		// Магическая восьмиконечная звезда / аметистовый кристалл
-		vector.DrawFilledCircle(screen, cx, cy, 9.5, allodsAmethyst, true)
-		drawTriangle(screen, cx, cy-10, cx-4, cy+2, cx+4, cy+2, ink)
-		drawTriangle(screen, cx, cy+10, cx-4, cy-2, cx+4, cy-2, ink)
-		drawTriangle(screen, cx-10, cy, cx+2, cy-4, cx+2, cy+4, ink)
-		drawTriangle(screen, cx+10, cy, cx-2, cy-4, cx-2, cy+4, ink)
-		vector.DrawFilledCircle(screen, cx, cy, 2.5, allodsAmberHi, true)
+		vector.DrawFilledCircle(screen, cx, cy, 9.5*s, allodsAmethyst, true)
+		drawTriangle(screen, cx, cy-10*s, cx-4*s, cy+2*s, cx+4*s, cy+2*s, ink)
+		drawTriangle(screen, cx, cy+10*s, cx-4*s, cy-2*s, cx+4*s, cy-2*s, ink)
+		drawTriangle(screen, cx-10*s, cy, cx+2*s, cy-4*s, cx+2*s, cy+4*s, ink)
+		drawTriangle(screen, cx+10*s, cy, cx-2*s, cy-4*s, cx-2*s, cy+4*s, ink)
+		vector.DrawFilledCircle(screen, cx, cy, 2.5*s, allodsAmberHi, true)
 
 	case "menu":
-		// Резной бронзовый свиток / 3 золотые полосы с наконечниками
 		for _, dy := range []float32{-6, 0, 6} {
-			vector.StrokeLine(screen, cx-8, cy+dy, cx+8, cy+dy, 2.4, ink, false)
-			vector.DrawFilledCircle(screen, cx-9, cy+dy, 1.5, allodsGoldHi, false)
-			vector.DrawFilledCircle(screen, cx+9, cy+dy, 1.5, allodsGoldHi, false)
+			vector.StrokeLine(screen, cx-8*s, cy+dy*s, cx+8*s, cy+dy*s, 2.4*s, ink, false)
+			vector.DrawFilledCircle(screen, cx-9*s, cy+dy*s, 1.5*s, allodsGoldHi, true)
+			vector.DrawFilledCircle(screen, cx+9*s, cy+dy*s, 1.5*s, allodsGoldHi, true)
 		}
 	}
 }
