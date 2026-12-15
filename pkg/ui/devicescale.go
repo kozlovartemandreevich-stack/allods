@@ -193,7 +193,12 @@ func (v *Viewer) edgeMargin() int {
 }
 
 // inEdgeMargin reports a position in the strip of a window of size win.
+// На мобильных ОС (iOS/Android) отключаем скролл от краёв экрана, чтобы
+// курсор не уводил карту при касаниях или в покое.
 func (v *Viewer) inEdgeMargin(x, y int, win image.Point) bool {
+	if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+		return false
+	}
 	m := v.edgeMargin()
 	return x < m || y < m || x >= win.X-m || y >= win.Y-m
 }

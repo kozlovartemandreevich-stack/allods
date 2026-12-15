@@ -13,25 +13,38 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
-// mobileTouchState переводит нативные касания Android/iOS в appInput
+type touchMode int
+
+const (
+	touchModeLMB touchMode = iota
+	touchModeRMB
+	touchModeCam
+)
+
+// mobileTouchState переводит нативные касания Android/iOS в appInput,
+// удерживает последнюю позицию курсора (чтобы iOS не сбрасывал её в 0,0)
 // и рисует компактную полупрозрачную панель быстрых кнопок поверх игры.
 type mobileTouchState struct {
-	rightMode    bool
-	panelOpen    bool
-	initialized  bool
-	activeID     ebiten.TouchID
-	hasActive    bool
-	startX       int
-	startY       int
-	lastX        int
-	lastY        int
-	startTime    time.Time
-	longFired    bool
-	twoFingerSeq bool
-	pendingKey   ebiten.Key
-	pendingEsc   bool
-	pendingEnter bool
-	winW, winH   int
+	mode          touchMode
+	panelOpen     bool
+	initialized   bool
+	activeID      ebiten.TouchID
+	hasActive     bool
+	startX        int
+	startY        int
+	lastX         int
+	lastY         int
+	startTime     time.Time
+	longFired     bool
+	twoFinger     bool
+	twoStartX     int
+	twoStartY     int
+	twoDragging   bool
+	pendingKey    ebiten.Key
+	pendingEsc    bool
+	pendingEnter  bool
+	pendingRMBRel bool
+	winW, winH    int
 }
 
 var mobileTouch mobileTouchState
@@ -50,19 +63,21 @@ func (m *mobileTouchState) buttons() []touchButton {
 	if m.winW <= 0 || m.winH <= 0 {
 		return nil
 	}
-	const bw, bh, gap, pad = 74, 34, 6, 8
+	const bw, bh, gap, pad = 84, 38, 6, 10
 	x := m.winW - bw - pad
 	y := pad
 	btns := []touchButton{
-		{id: "toggle", label: "[=]", rect: image.Rect(m.winW-44-pad, y, m.winW-pad, y+30)},
+		{id: "toggle", label: "[ = ]", rect: image.Rect(m.winW-50-pad, y, m.winW-pad, y+34)},
 	}
 	if !m.panelOpen {
 		return btns
 	}
-	y += 36
+	y += 40
 	modeLabel := "LMB"
-	if m.rightMode {
+	if m.mode == touchModeRMB {
 		modeLabel = "RMB"
+	} else if m.mode == touchModeCam {
+		modeLabel = "CAM"
 	}
 	items := []struct{ id, label string }{
 		{"mode", modeLabel},
@@ -93,18 +108,62 @@ func (m *mobileTouchState) hitButton(x, y int) (string, bool) {
 	return "", false
 }
 
+func (m *mobileTouchState) setCursor(in *appInput, x, y int) {
+	if x < 1 {
+		x = 1
+	}
+	if y < 1 {
+		y = 1
+	}
+	if m.winW > 2 && x >= m.winW-1 {
+		x = m.winW - 2
+	}
+	if m.winH > 2 && y >= m.winH-1 {
+		y = m.winH - 2
+	}
+	m.lastX, m.lastY = x, y
+	in.CursorX, in.CursorY = x, y
+	in.Viewer.CursorX, in.Viewer.CursorY = x, y
+}
+
 // applyMobileTouch дополняет appInput событиями касаний на Android/iOS.
-// На ПК при отсутствии касаний не изменяет ввод.
+// На ПК ничего не меняет.
 func applyMobileTouch(in *appInput, winW, winH int) {
 	if !isMobileOS() {
 		return
 	}
 	m := &mobileTouch
+	if winW > 0 && winH > 0 {
+		m.winW, m.winH = winW, winH
+	}
 	if !m.initialized {
 		m.initialized = true
 		m.panelOpen = true
+		if m.winW > 0 && m.winH > 0 {
+			m.lastX, m.lastY = m.winW/2, m.winH/2
+		} else {
+			m.lastX, m.lastY = 320, 240
+		}
 	}
-	m.winW, m.winH = winW, winH
+
+	// КРИТИЧНО для iOS/Android: ebiten.CursorPosition() при отсутствии касаний
+	// возвращает (0, 0), из-за чего курсор прилипает к верхнему краю экрана.
+	// Всегда держим последнюю валидную позицию касания и обнуляем фантомную мышь.
+	in.PrimaryPressed = false
+	in.PrimaryReleased = false
+	in.SecondaryPressed = false
+	in.SecondaryReleased = false
+	in.Viewer.PrimaryDown = false
+	in.Viewer.SecondaryDown = false
+	in.Viewer.MiddleDown = false
+	m.setCursor(in, m.lastX, m.lastY)
+
+	// Завершаем короткий правый клик на следующем тике
+	if m.pendingRMBRel {
+		m.pendingRMBRel = false
+		in.SecondaryReleased = true
+		in.Viewer.SecondaryDown = false
+	}
 
 	// Применяем отложенную виртуальную клавишу
 	if m.pendingEsc {
@@ -134,7 +193,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			case "toggle":
 				m.panelOpen = !m.panelOpen
 			case "mode":
-				m.rightMode = !m.rightMode
+				m.mode = (m.mode + 1) % 3
 			case "pause":
 				m.pendingKey = ebiten.KeySpace
 			case "menu":
@@ -150,24 +209,39 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		}
 	}
 
-	// Тап двумя пальцами -> правый клик в точке первого пальца
-	if len(active) >= 2 && !m.twoFingerSeq {
-		m.twoFingerSeq = true
-		tx, ty := ebiten.TouchPosition(active[0])
-		m.lastX, m.lastY = tx, ty
-		in.CursorX, in.CursorY = tx, ty
-		in.Viewer.CursorX, in.Viewer.CursorY = tx, ty
-		in.SecondaryPressed = true
-		in.Viewer.SecondaryDown = true
-		m.hasActive = false
+	// Жест двумя пальцами: перетаскивание карты (MiddleDown) или короткий тап = ПКМ
+	if len(active) >= 2 {
+		x0, y0 := ebiten.TouchPosition(active[0])
+		x1, y1 := ebiten.TouchPosition(active[1])
+		cx, cy := (x0+x1)/2, (y0+y1)/2
+		if !m.twoFinger {
+			m.twoFinger = true
+			m.twoDragging = false
+			m.twoStartX, m.twoStartY = cx, cy
+			m.hasActive = false
+			m.setCursor(in, cx, cy)
+			return
+		}
+		m.setCursor(in, cx, cy)
+		if math.Hypot(float64(cx-m.twoStartX), float64(cy-m.twoStartY)) > 10 {
+			m.twoDragging = true
+		}
+		if m.twoDragging {
+			in.Viewer.MiddleDown = true
+		}
 		return
 	}
-	if m.twoFingerSeq && len(active) == 0 {
-		m.twoFingerSeq = false
-		in.CursorX, in.CursorY = m.lastX, m.lastY
-		in.Viewer.CursorX, in.Viewer.CursorY = m.lastX, m.lastY
-		in.SecondaryReleased = true
-		in.Viewer.SecondaryDown = false
+	if m.twoFinger {
+		wasDrag := m.twoDragging
+		m.twoFinger = false
+		m.twoDragging = false
+		if !wasDrag {
+			// Короткий тап двумя пальцами -> правый клик
+			m.setCursor(in, m.twoStartX, m.twoStartY)
+			in.SecondaryPressed = true
+			in.Viewer.SecondaryDown = true
+			m.pendingRMBRel = true
+		}
 		return
 	}
 
@@ -178,16 +252,17 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		m.activeID = id
 		m.hasActive = true
 		m.startX, m.startY = tx, ty
-		m.lastX, m.lastY = tx, ty
 		m.startTime = time.Now()
 		m.longFired = false
+		m.setCursor(in, tx, ty)
 
-		in.CursorX, in.CursorY = tx, ty
-		in.Viewer.CursorX, in.Viewer.CursorY = tx, ty
-		if m.rightMode {
+		switch m.mode {
+		case touchModeCam:
+			in.Viewer.MiddleDown = true
+		case touchModeRMB:
 			in.SecondaryPressed = true
 			in.Viewer.SecondaryDown = true
-		} else {
+		default:
 			in.PrimaryPressed = true
 			in.Viewer.PrimaryDown = true
 		}
@@ -197,9 +272,10 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 	if m.hasActive {
 		if inpututil.IsTouchJustReleased(m.activeID) {
 			m.hasActive = false
-			in.CursorX, in.CursorY = m.lastX, m.lastY
-			in.Viewer.CursorX, in.Viewer.CursorY = m.lastX, m.lastY
-			if m.longFired || m.rightMode {
+			m.setCursor(in, m.lastX, m.lastY)
+			if m.mode == touchModeCam {
+				in.Viewer.MiddleDown = false
+			} else if m.longFired || m.mode == touchModeRMB {
 				in.SecondaryReleased = true
 				in.Viewer.SecondaryDown = false
 			} else {
@@ -209,25 +285,27 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			m.longFired = false
 			return
 		}
-		// Удержание / перетаскивание
 		tx, ty := ebiten.TouchPosition(m.activeID)
-		if tx != 0 || ty != 0 {
-			m.lastX, m.lastY = tx, ty
+		if tx > 0 || ty > 0 {
+			m.setCursor(in, tx, ty)
 		}
-		in.CursorX, in.CursorY = m.lastX, m.lastY
-		in.Viewer.CursorX, in.Viewer.CursorY = m.lastX, m.lastY
+
+		if m.mode == touchModeCam {
+			in.Viewer.MiddleDown = true
+			return
+		}
 
 		// Долгое нажатие (>380мс без сдвига) -> правый клик
 		dist := math.Hypot(float64(m.lastX-m.startX), float64(m.lastY-m.startY))
-		if !m.rightMode && !m.longFired && dist < 14 && time.Since(m.startTime) >= 380*time.Millisecond {
+		if m.mode == touchModeLMB && !m.longFired && dist < 14 && time.Since(m.startTime) >= 380*time.Millisecond {
 			m.longFired = true
 			in.PrimaryReleased = true
 			in.Viewer.PrimaryDown = false
 			in.SecondaryPressed = true
 			in.Viewer.SecondaryDown = true
-		} else if !m.rightMode && !m.longFired {
+		} else if m.mode == touchModeLMB && !m.longFired {
 			in.Viewer.PrimaryDown = true
-		} else if m.rightMode || m.longFired {
+		} else {
 			in.Viewer.SecondaryDown = true
 		}
 	}
@@ -241,16 +319,19 @@ func drawMobileTouchOverlay(screen *ebiten.Image) {
 	b := screen.Bounds()
 	mobileTouch.winW, mobileTouch.winH = b.Dx(), b.Dy()
 	for _, btn := range mobileTouch.buttons() {
-		bg := color.RGBA{R: 22, G: 17, B: 13, A: 185}
-		border := color.RGBA{R: 156, G: 116, B: 68, A: 220}
-		if btn.id == "mode" && mobileTouch.rightMode {
-			bg = color.RGBA{R: 130, G: 46, B: 22, A: 210}
-			border = color.RGBA{R: 240, G: 177, B: 100, A: 240}
+		bg := color.RGBA{R: 22, G: 17, B: 13, A: 195}
+		border := color.RGBA{R: 156, G: 116, B: 68, A: 230}
+		if btn.id == "mode" && mobileTouch.mode == touchModeRMB {
+			bg = color.RGBA{R: 135, G: 44, B: 20, A: 215}
+			border = color.RGBA{R: 245, G: 180, B: 100, A: 245}
+		} else if btn.id == "mode" && mobileTouch.mode == touchModeCam {
+			bg = color.RGBA{R: 28, G: 84, B: 120, A: 215}
+			border = color.RGBA{R: 130, G: 200, B: 245, A: 245}
 		}
 		x, y := float32(btn.rect.Min.X), float32(btn.rect.Min.Y)
 		w, h := float32(btn.rect.Dx()), float32(btn.rect.Dy())
 		vector.DrawFilledRect(screen, x, y, w, h, bg, false)
 		vector.StrokeRect(screen, x, y, w, h, 1.5, border, false)
-		ebitenutil.DebugPrintAt(screen, btn.label, btn.rect.Min.X+10, btn.rect.Min.Y+9)
+		ebitenutil.DebugPrintAt(screen, btn.label, btn.rect.Min.X+12, btn.rect.Min.Y+11)
 	}
 }
