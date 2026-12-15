@@ -1,0 +1,973 @@
+package game
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"againrom/pkg/formats/alm"
+	"againrom/pkg/mapedit"
+	"againrom/pkg/mod"
+	"againrom/pkg/scriptprofile"
+	"againrom/pkg/ui"
+	"againrom/pkg/words"
+)
+
+type editorPackageSpec struct {
+	ID, Title, Kind                     string
+	Manifest                            mod.Manifest
+	Number, After, Guest, Chapter, Gold int
+	Party                               []mod.GuestMember
+	AutoGetMission                      *int `json:",omitempty"`
+	MainParty                           bool `json:",omitempty"`
+	// Adjust is the row's adjust: the characters its fresh start changes.
+	Adjust []mod.Adjustment `json:",omitempty"`
+	// Class and Sex are the guest row's hero words, empty when the row
+	// names none.
+	Class, Sex string `json:",omitempty"`
+	// Report is the row's report dialogue and ReportPlace its room page,
+	// both empty when the row names none.
+	Report, ReportPlace string `json:",omitempty"`
+	// RouteColor is the row's route_color, empty for the automatic colour.
+	RouteColor string `json:",omitempty"`
+	// Kept is the route held under the other kind of the kind choice.
+	Kept *editorRouteSpec `json:",omitempty"`
+}
+
+type editorRouteSpec struct {
+	After, Guest, Chapter, Gold int
+	// Number is the mission number the kind had; 0 keeps the current one.
+	Number         int
+	Party          []mod.GuestMember
+	AutoGetMission *int
+	MainParty      bool
+	Class, Sex     string
+}
+
+func (p *editorPackageSpec) swapRoute() {
+	party := func(g []mod.GuestMember) []mod.GuestMember { return mod.CloneMission(mod.Mission{Party: g}).Party }
+	auto := func(v *int) *int {
+		if v == nil {
+			return nil
+		}
+		n := *v
+		return &n
+	}
+	kept := &editorRouteSpec{Number: p.Number, After: p.After, Guest: p.Guest, Chapter: p.Chapter, Gold: p.Gold, Party: party(p.Party),
+		AutoGetMission: auto(p.AutoGetMission), MainParty: p.MainParty, Class: p.Class, Sex: p.Sex}
+	next := editorRouteSpec{}
+	if p.Kept != nil {
+		next = *p.Kept
+	}
+	p.After, p.Guest, p.Chapter, p.Gold = next.After, next.Guest, next.Chapter, next.Gold
+	if next.Number != 0 {
+		p.Number = next.Number
+	}
+	p.Party, p.AutoGetMission, p.MainParty = party(next.Party), auto(next.AutoGetMission), next.MainParty
+	p.Class, p.Sex, p.Kept = next.Class, next.Sex, kept
+}
+
+// defaultGuestRoute gives a package that has no guest route the installed
+// campaign's own guest mission: its number and the won mission it follows,
+// played by the main party. A guest row needs After of 1 or more to be
+// written.
+func (s *mapInspectionEdits) defaultGuestRoute(p *editorPackageSpec) {
+	x := s.inspector
+	if x.archives == nil || x.archives.Containers == nil {
+		return
+	}
+	if c, err := x.loadCampaign(); err == nil {
+		if m, err := testPlayGuest(c, x.archives.Containers); err == nil {
+			p.Number, p.After = m.Number, m.After
+			p.MainParty, p.Guest, p.Chapter, p.Party = true, 0, 0, nil
+		}
+	}
+}
+
+type editorWorkspaceState struct {
+	Pages   map[string][]byte
+	Package editorPackageSpec
+	Project *editorModDocument
+	// Sections is the install path of the one text file in Pages whose #key
+	// sections are the map's pages; "": Pages are the map's own page files.
+	Sections string `json:",omitempty"`
+	// Labels are the mapmaker's names of variable registers, UTF-8; the
+	// labels file beside the map holds them.
+	Labels map[uint32]string `json:",omitempty"`
+	// Dialogues are the map's interactive dialogue files by name; a name held
+	// with no bytes is a dialogue removed since the last save.
+	Dialogues map[string][]byte `json:",omitempty"`
+}
+
+type editorWorkspaceSnapshot struct {
+	workspace *editorWorkspaceState
+	model     *mapedit.Editor
+	source    string
+	// carried is the edits' carry count the step was recorded under.
+	carried int
+}
+
+func cloneWorkspace(w *editorWorkspaceState) *editorWorkspaceState {
+	if w == nil {
+		return nil
+	}
+	next := *w
+	next.Project = w.Project.clone()
+	party := mod.CloneMission(mod.Mission{Party: w.Package.Party})
+	next.Package.Party = party.Party
+	next.Package.Adjust = mod.CloneAdjust(w.Package.Adjust)
+	if w.Package.AutoGetMission != nil {
+		v := *w.Package.AutoGetMission
+		next.Package.AutoGetMission = &v
+	}
+	next.Package.Manifest = mod.CloneManifest(w.Package.Manifest)
+	next.Pages = make(map[string][]byte, len(w.Pages))
+	for name, b := range w.Pages {
+		next.Pages[name] = bytes.Clone(b)
+	}
+	next.Labels = maps.Clone(w.Labels)
+	if w.Dialogues != nil {
+		next.Dialogues = make(map[string][]byte, len(w.Dialogues))
+		for name, b := range w.Dialogues {
+			next.Dialogues[name] = bytes.Clone(b)
+		}
+	}
+	return &next
+}
+
+func workspaceBytes(w *editorWorkspaceState) []byte {
+	if w == nil {
+		return nil
+	}
+	b, _ := json.Marshal(w)
+	return b
+}
+
+func decodeWorkspace(b []byte, w *editorWorkspaceState) { _ = json.Unmarshal(b, w) }
+
+func (s *mapInspectionEdits) checkpointPages() {
+	var saved editorWorkspaceState
+	_ = json.Unmarshal(s.savedWorkspace, &saved)
+	w := *s.workspace
+	w.Package = saved.Package
+	s.savedWorkspace = workspaceBytes(&w)
+}
+
+// checkpointForm takes the New mod form as saved.
+func (s *mapInspectionEdits) checkpointForm() {
+	if s.workspace == nil {
+		return
+	}
+	var saved editorWorkspaceState
+	_ = json.Unmarshal(s.savedWorkspace, &saved)
+	p := s.workspace.Package
+	saved.Package.ID, saved.Package.Title = p.ID, p.Title
+	saved.Package.Manifest.ID, saved.Package.Manifest.Title = p.Manifest.ID, p.Manifest.Title
+	s.savedWorkspace = workspaceBytes(&saved)
+}
+
+func (s *mapInspectionEdits) prepareWorkspace() error {
+	x := s.inspector
+	if s.workspace != nil {
+		if s.workspace.Project == nil && x.mod != nil {
+			bound := cloneWorkspace(s.workspace)
+			if err := s.bindWorkspaceMod(bound, s.source); err != nil {
+				return err
+			}
+			var saved editorWorkspaceState
+			decodeWorkspace(s.savedWorkspace, &saved)
+			if err := s.bindWorkspaceMod(&saved, s.source); err != nil {
+				return err
+			}
+			s.workspace = bound
+			s.savedWorkspace = workspaceBytes(&saved)
+			s.syncModDocument(s.workspace, saved.Pages, saved.Labels, false)
+			s.workspaceImage = workspaceBytes(s.workspace)
+			for _, history := range [][]editorWorkspaceSnapshot{s.undoWorkspace, s.redoWorkspace} {
+				for i := range history {
+					if history[i].workspace != nil && history[i].workspace.Project == nil {
+						history[i].workspace = cloneWorkspace(history[i].workspace)
+						if err := s.bindWorkspaceMod(history[i].workspace, history[i].source); err != nil {
+							return err
+						}
+						s.syncModDocument(history[i].workspace, saved.Pages, saved.Labels, false)
+					}
+				}
+			}
+		}
+		return nil
+	}
+	w := &editorWorkspaceState{Pages: map[string][]byte{}, Package: editorPackageSpec{ID: "authored-map", Title: "Authored map", Kind: mod.MissionGuest, Manifest: defaultPackageManifest(s.inspector.installGame())}}
+	w.Package.Manifest.Description = s.inspector.word("editor.mod.description.default")
+	if s.model == nil {
+		// No map is open: the workspace is the opened mod's alone, or empty
+		// draft fields for the New mod form on the start screen.
+		if s.inspector.mod == nil {
+			w.Package.ID, w.Package.Title = "", ""
+		}
+		if err := s.bindWorkspaceMod(w, ""); err != nil {
+			return err
+		}
+		w.Package.Manifest.ID, w.Package.Manifest.Title = w.Package.ID, w.Package.Title
+		s.workspace, s.workspaceImage = w, workspaceBytes(w)
+		s.savedWorkspace = s.workspaceImage
+		return nil
+	}
+	// A row that keeps page files reads them; a row whose pages are sections
+	// of a text file reads that file.
+	if !s.row().pageFiles() {
+		s.openSectionFile(w)
+	} else if p := x.editorPages(s.source); p != nil {
+		if p.Err != nil {
+			return p.Err
+		}
+		for name, b := range p.Files() {
+			if missionPageName(name) {
+				w.Pages[name] = bytes.Clone(b)
+			}
+		}
+	}
+	if err := s.bindWorkspaceMod(w, s.source); err != nil {
+		return err
+	}
+	if w.Package.Number == 0 {
+		s.defaultGuestRoute(&w.Package)
+	}
+	if labels, err := x.mapLabels(s.source); err != nil {
+		s.labelsUnread = true
+		s.openNote = fmt.Sprintf(words.For(x.pageLanguage()).Text("editor.labels.unread"), x.inLanguage(err))
+	} else if _, sc, err := wizardScript(s.model); err == nil {
+		w.Labels = liveLabels(sc, s.model.Profile(), labels)
+	}
+	s.openDialogues(w, s.source)
+	w.Package.Manifest.ID, w.Package.Manifest.Title = w.Package.ID, w.Package.Title
+	s.workspace, s.workspaceImage = w, workspaceBytes(w)
+	s.savedWorkspace = s.workspaceImage
+	return nil
+}
+
+func (s *mapInspectionEdits) bindWorkspaceMod(w *editorWorkspaceState, source string) error {
+	m := s.inspector.mod
+	if m == nil || w.Project != nil {
+		return nil
+	}
+	if err := w.openProject(m); err != nil {
+		return err
+	}
+	w.Project.Selected = -1
+	w.Package.ID, w.Package.Title = m.id, m.title
+	w.Package.Manifest, _ = mod.ParseManifest(m.manifest)
+	if s.model != nil {
+		if entry, ok := m.entryFor(source); ok {
+			w.Package = modPackageSpec(entry, w.Package)
+			for i, mission := range w.Project.Missions {
+				if mission.RowID() == entry.RowID() {
+					w.Project.Selected = i
+					break
+				}
+			}
+		} else if rel, err := filepath.Rel(m.dir, source); err == nil && filepath.IsLocal(rel) && ui.ParseMapSource(source).Kind == ui.SourceHost {
+			// A map of the mod no row names is held by its path.
+			w.Project.Loose = filepath.ToSlash(rel)
+		}
+	}
+	return nil
+}
+
+// liveLabels is the labels whose registers are still variables: a register a
+// node addresses, or one no check result takes, at or above the condition
+// count; on an extended map any variable of the array. A label of any other
+// register is dropped.
+func liveLabels(sc alm.Script, limits scriptprofile.Profile, labels map[uint32]string) map[uint32]string {
+	addressed := variableRegisters(sc)
+	var out map[uint32]string
+	for r, label := range labels {
+		if sc.Extended && r < scriptprofile.ExtendedVariables || r < uint32(limits.Registers) && (addressed[r] || uint64(r) >= uint64(len(sc.Conditions))) {
+			if out == nil {
+				out = map[uint32]string{}
+			}
+			out[r] = label
+		}
+	}
+	return out
+}
+
+// labelsForSave is what the save writes for the labels file: the live labels,
+// or, with none, the file the open could not read left as it is.
+func (s *mapInspectionEdits) labelsForSave() []byte {
+	var labels map[uint32]string
+	if s.model != nil && s.workspace != nil {
+		if _, sc, err := wizardScript(s.model); err == nil {
+			labels = liveLabels(sc, s.model.Profile(), s.workspace.Labels)
+		}
+	}
+	if len(labels) == 0 && s.labelsUnread {
+		return []byte{}
+	}
+	return encodeMapLabels(labels)
+}
+
+func (s *mapInspectionEdits) rememberWorkspace(mapEdit bool) {
+	s.undoWorkspace = append(s.undoWorkspace, editorWorkspaceSnapshot{workspace: s.workspace, model: s.model, source: s.source, carried: s.carried})
+	s.redoWorkspace = nil
+	s.workspaceHistory = true
+}
+
+func (s *mapInspectionEdits) travelWorkspace(undo bool) (*ui.InspectionDocument, error) {
+	from, to := &s.redoWorkspace, &s.undoWorkspace
+	if undo {
+		from, to = to, from
+	}
+	last := (*from)[len(*from)-1]
+	if last.carried != s.carried {
+		// A step that changes which map these edits hold comes back whole:
+		// its own map's part is no part of the map held now.
+		if sameSaveName(last.source, s.source) {
+			last.workspace = s.carriedOver(last.workspace)
+		} else {
+			last.workspace = s.wholeStep(last.workspace)
+		}
+	}
+	trial := *s
+	trial.workspace, trial.model, trial.source = last.workspace, last.model, last.source
+	oldMod := s.inspector.mod
+	if !bytes.Equal(s.workspace.contextDraft(), last.workspace.contextDraft()) {
+		if err := s.draftModContext(last.workspace); err != nil {
+			return nil, err
+		}
+	}
+	d, err := trial.project(last.model)
+	if err != nil {
+		s.inspector.setEditorMod(oldMod)
+		return nil, err
+	}
+	*to = append(*to, editorWorkspaceSnapshot{workspace: s.workspace, model: s.model, source: s.source, carried: s.carried})
+	*from = (*from)[:len(*from)-1]
+	s.model, s.workspace, s.source, s.built = last.model, last.workspace, last.source, trial.built
+	if d != nil {
+		d.Edits = s
+	}
+	s.refreshModSelection()
+	s.workspaceImage = workspaceBytes(s.workspace)
+	if d != nil && d.Script != nil {
+		s.inspector.messageTargets(d.Script.Targets, s.workspace, s.row().messages)
+	}
+	return d, nil
+}
+
+func (s *mapInspectionEdits) modelHistory(undo bool) (*ui.InspectionDocument, error) {
+	next := s.model.Clone()
+	changed := false
+	if undo {
+		changed = next.Undo()
+	} else {
+		changed = next.Redo()
+	}
+	if !changed {
+		return nil, nil
+	}
+	d, err := s.project(next)
+	if err == nil {
+		s.model = next
+	}
+	return d, err
+}
+
+func (s *mapInspectionEdits) changeWorkspace(apply func(*editorWorkspaceState) error) (*ui.InspectionDocument, error) {
+	if err := s.prepareWorkspace(); err != nil {
+		return nil, err
+	}
+	next := cloneWorkspace(s.workspace)
+	if err := apply(next); err != nil {
+		return nil, err
+	}
+	s.syncModDocument(next, s.workspace.Pages, s.workspace.Labels, false)
+	image := workspaceBytes(next)
+	if bytes.Equal(image, s.workspaceImage) {
+		return nil, nil
+	}
+	oldMod := s.inspector.mod
+	if !bytes.Equal(s.workspace.contextDraft(), next.contextDraft()) {
+		if err := s.draftModContext(next); err != nil {
+			return nil, err
+		}
+	}
+	old := s.workspace
+	s.workspace = next
+	d, err := s.project(s.model)
+	s.workspace = old
+	if err != nil {
+		s.inspector.setEditorMod(oldMod)
+		return nil, err
+	}
+	s.rememberWorkspace(false)
+	s.workspace = next
+	s.workspaceImage = image
+	if d != nil && d.Script != nil {
+		s.inspector.messageTargets(d.Script.Targets, s.workspace, s.row().messages)
+	}
+	return d, nil
+}
+
+func workspaceText(key, label, value string) ui.InspectionField {
+	return ui.InspectionField{Key: key, Label: label, Text: true, TextValue: value}
+}
+
+// pageLine is a read-only line of text on one of W's pages, in group. A note
+// kind other than ui.NoteNone makes it a note: the page shows it in its notes
+// block, marked by its kind, and not as a row.
+func (x *MapInspector) pageLine(note ui.NoteKind, key, group, text string) ui.InspectionField {
+	return ui.InspectionField{Key: key, Group: group, ReadOnly: true, Text: true, TextValue: text, Note: note, Lines: []ui.InspectionLine{{Text: x.inspectionUTF8(text)}}}
+}
+
+// dataLine is a line showing text whose value is v, data an import copies.
+func (x *MapInspector) dataLine(key, v, text string) ui.InspectionField {
+	f := x.pageLine(ui.NoteNone, key, "", text)
+	f.TextValue = v
+	return f
+}
+
+// keptLines are the line naming keys of row prefix no page writes.
+func (x *MapInspector) keptLines(prefix string, keys ...string) []ui.InspectionField {
+	if len(keys) == 0 {
+		return nil
+	}
+	named := make([]string, len(keys))
+	for i, k := range keys {
+		named[i] = x.keyName(k)
+	}
+	v := strings.Join(named, ", ")
+	kept := x.dataLine(prefix+"kept", v, fmt.Sprintf(x.word("editor.page.kept"), v))
+	kept.Note = ui.NoteInfo
+	return []ui.InspectionField{kept}
+}
+
+// keyName is a mod file key as the window names the setting it holds, the
+// key itself where the words name none.
+func (x *MapInspector) keyName(key string) string {
+	if id, ok := keyWords[key]; ok {
+		return x.word(id)
+	}
+	return key
+}
+
+// keyWords are the word ids of the mod file keys W names.
+var keyWords = map[string]string{
+	"layer": "editor.key.layer", "figure": "editor.key.figure", "selection": "editor.key.selection",
+	"off_false": "editor.key.off_false", "missions": "editor.key.missions", "cite": "editor.key.cite",
+	"rays": "editor.key.rays", "effect": "editor.key.effect", "heal_hostile": "editor.key.heal_hostile",
+	"self_cast": "editor.key.self_cast", "area_hits": "editor.key.area_hits", "power": "editor.key.power",
+	"damage_factor": "editor.key.damage_factor", "range_bonus": "editor.key.range_bonus",
+	"duration_factor": "editor.key.duration_factor", "magnitude": "editor.key.magnitude",
+	"building.tavern": "editor.key.building.tavern",
+}
+
+// workspaceScope is a page of the mod window with a scope of its own: its
+// fields and their setter, asked before the map's and the package's scopes.
+// A scope ending in a dot takes every scope it starts.
+type workspaceScope struct {
+	scope  string
+	fields func(s *mapInspectionEdits, scope string) []ui.InspectionField
+	set    func(s *mapInspectionEdits, scope, key, value string) (*ui.InspectionDocument, error)
+	// holds is whether the page has fields, answered without building them;
+	// nil asks the fields.
+	holds func(s *mapInspectionEdits) bool
+	// rows, on a page of rows, is its write as a whole page and its save
+	// gate; nil for a page of neither.
+	rows *pageRows
+}
+
+// modPageHolds is whether a mod's own page shows: a mod folder is open, not
+// packed, and the workspace is ready. Each such page's fields give at least
+// one field then, and none otherwise.
+func (s *mapInspectionEdits) modPageHolds() bool {
+	x := s.inspector
+	return x.mod != nil && !x.mod.packed && s.prepareWorkspace() == nil
+}
+
+// WorkspaceHolds is whether WorkspaceFields(scope) gives a field.
+func (s *mapInspectionEdits) WorkspaceHolds(scope string) bool {
+	if r, ok := pageScope(scope); ok && r.holds != nil {
+		return r.holds(s)
+	}
+	return len(s.WorkspaceFields(scope)) > 0
+}
+
+// workspaceScopes is the pages of a scope of their own; a page is one row of
+// workspaceScopeRows.
+var workspaceScopes []workspaceScope
+
+// The rows are set at init: a page's fields ask WorkspaceFields again.
+func init() { workspaceScopes = workspaceScopeRows() }
+
+func workspaceScopeRows() []workspaceScope {
+	type edits = mapInspectionEdits
+	page := func(scope string, fields func(*edits) []ui.InspectionField, set func(*edits, string, string) (*ui.InspectionDocument, error)) workspaceScope {
+		return workspaceScope{scope, func(s *edits, _ string) []ui.InspectionField { return fields(s) },
+			func(s *edits, _, key, value string) (*ui.InspectionDocument, error) { return set(s, key, value) }, nil, nil}
+	}
+	modPage := func(scope string, fields func(*edits) []ui.InspectionField, set func(*edits, string, string) (*ui.InspectionDocument, error)) workspaceScope {
+		r := page(scope, fields, set)
+		r.holds = (*edits).modPageHolds
+		return r
+	}
+	rowsPage := func(r workspaceScope, p pageRows) workspaceScope {
+		r.rows = &p
+		return r
+	}
+	return []workspaceScope{
+		{"campaign.", (*edits).campaignFields, (*edits).setCampaignField, nil, nil},
+		page("handout", (*edits).handoutFields, (*edits).setHandoutField),
+		page(ui.GraphAddScope, (*edits).addMapFields, (*edits).setAddMapField),
+		{ui.ModWorldMapScope, func(s *edits, _ string) []ui.InspectionField { return s.worldMapFields() },
+			func(s *edits, _, key, value string) (*ui.InspectionDocument, error) {
+				return s.setWorldMapField(key, value)
+			}, (*edits).worldMapHolds, nil},
+		rowsPage(modPage(ui.ModTerrainScope, (*edits).terrainFields, (*edits).setTerrainField), terrainRows),
+		rowsPage(modPage(ui.ModCharactersScope, (*edits).charactersFields, (*edits).setCharactersField), charactersRows),
+		rowsPage(modPage(ui.ModItemsScope, (*edits).itemsFields, (*edits).setItemsField), itemsRows),
+		rowsPage(modPage(ui.ModSpellsScope, (*edits).spellsFields, (*edits).setSpellsField), spellsRows),
+		rowsPage(modPage(ui.ModTownsScope, (*edits).townsFields, (*edits).setTownsField), townsRows),
+		rowsPage(modPage(ui.ModBodiesScope, (*edits).bodiesFields, (*edits).setBodiesField), bodiesRows),
+		rowsPage(modPage(ui.ModCompanionsScope, (*edits).companionsFields, (*edits).setCompanionsField), companionsRows),
+		rowsPage(modPage(ui.ModScreensScope, (*edits).screensFields, (*edits).setScreensField), screensRows),
+		rowsPage(modPage(ui.ModSettingsScope, (*edits).settingsFields, (*edits).setSettingsField), settingsRows),
+		rowsPage(modPage(ui.ModSpeakersScope, (*edits).speakersFields, (*edits).setSpeakersField), speakersRows),
+		rowsPage(modPage(ui.ModGlobalsScope, (*edits).globalsFields, (*edits).setGlobalsField), globalsRows),
+		rowsPage(modPage(ui.ModFilesScope, (*edits).filesFields, (*edits).setFilesField), filesRows()),
+		dialoguesPage(modPage(ui.ModDialoguesScope, (*edits).dialoguesFields, (*edits).setDialoguesField)),
+	}
+}
+
+// pageScope is the row of workspaceScopes that takes scope.
+func pageScope(scope string) (workspaceScope, bool) {
+	for _, r := range workspaceScopes {
+		if r.scope == scope || strings.HasSuffix(r.scope, ".") && strings.HasPrefix(scope, r.scope) {
+			return r, true
+		}
+	}
+	return workspaceScope{}, false
+}
+
+func (s *mapInspectionEdits) WorkspaceFields(scope string) []ui.InspectionField {
+	if !s.row().offersScope(scope) {
+		return nil
+	}
+	if r, ok := pageScope(scope); ok {
+		return r.fields(s, scope)
+	}
+	if s.model == nil && scope != "package" {
+		return nil
+	}
+	if err := s.prepareWorkspace(); err != nil {
+		return nil
+	}
+	switch scope {
+	case "metadata":
+		m, err := s.model.Map()
+		if err != nil {
+			return nil
+		}
+		name, desc := s.metaTexts()
+		out := []ui.InspectionField{workspaceText("name", fmt.Sprintf("Map name (1251, %d bytes)", name.Field.Width-1), s.model.TextField(alm.MapNameText).Decode([]byte(m.Name))), workspaceText("description", fmt.Sprintf("Description (1251, %d bytes)", desc.Field.Width-1), s.MapFacts().Description)}
+		if !alm.HasMetaWords(s.model.Format()) {
+			return out
+		}
+		for _, row := range []struct {
+			key   string
+			value uint32
+		}{{"angle", math.Float32bits(m.Angle)}, {"0c", m.Meta.Word0C}, {"10", m.Meta.Word10}, {"14", m.Meta.Word14}, {"18", m.Meta.Bitmask}, {ui.ModeFieldKey, m.Meta.Word70}, {"74", m.Meta.Word74}} {
+			if row.key == ui.ModeFieldKey {
+				out = append(out, s.inspector.modeField(row.value))
+				continue
+			}
+			out = append(out, ui.InspectionField{Key: row.key, Label: "Raw " + row.key + " bits (effect unknown)", Value: int64(row.value)})
+		}
+		return out
+	case "pages":
+		return s.pageFields()
+	case "package":
+		if s.inspector.mod == nil {
+			return s.startScreenFields()
+		}
+		p := s.workspace.Package
+		dir := s.inspector.mod.dir
+		out := []ui.InspectionField{workspaceText("folder", "Mod folder: Enter creates or opens", dir), workspaceText("id", "Mod ID (new folder's name)", p.ID), workspaceText("title", "Mod title", p.Title), workspaceText("kind", "Route: guest or replace", p.Kind)}
+		if d := s.workspace.Project; d != nil && d.Selected >= 0 && d.Selected < len(d.Missions) {
+			out = append(out, workspaceText("key", "Mission key", d.Missions[d.Selected].Key))
+		}
+		for _, row := range []struct {
+			key, label string
+			value      int
+		}{{"number", "Mission number", p.Number}, {"after", "Guest after won mission", p.After}, {"guest", "Guest companion", p.Guest}, {"chapter", "Guest town chapter", p.Chapter}, {"gold", "Guest gold", p.Gold}} {
+			out = append(out, ui.InspectionField{Key: row.key, Label: row.label, Value: int64(row.value)})
+		}
+		if m := s.workspace.Project; m != nil {
+			field := ui.InspectionField{Key: "source", Label: "Source mission / Up, Down"}
+			for n, entry := range m.Missions {
+				name := entry.RowID()
+				if entry.Title != "" {
+					name = entry.Title + " (" + entry.RowID() + ")"
+				}
+				if entry.Off {
+					name = s.inspector.word("editor.mod.disabled")
+				}
+				if entry.Kind == mod.MissionReplace {
+					name += " / " + s.inspector.word("editor.mod.replace")
+				}
+				field.Choices = append(field.Choices, s.inspector.textChoice(int64(n+1), fmt.Sprintf("%s: %d", name, entry.Number)))
+				if n == m.Selected {
+					field.Value = int64(n + 1)
+				}
+			}
+			out = append(out, field)
+		}
+		out = append(out[:3], append(s.manifestFields(), out[3:]...)...)
+		return s.modFields(out)
+	}
+	return nil
+}
+
+// opensMod reports whether a W field change opens, unpacks or closes a mod
+// rather than writing into a packed archive.
+func opensMod(scope, key, value string) bool {
+	if scope != "package" {
+		return false
+	}
+	if key == "folder-open" || key == "closemod" || key == "unpack" || key == "unpack-replace" {
+		return true
+	}
+	_, err := os.Lstat(strings.TrimSpace(value))
+	return key == "folder" && strings.TrimSpace(value) != "" && err == nil
+}
+
+func (s *mapInspectionEdits) SetWorkspaceField(scope, key, value string) (_ *ui.InspectionDocument, said error) {
+	defer s.worded(&said)
+	if !s.row().offersScope(scope) {
+		return nil, fmt.Errorf("unknown workspace %q", scope)
+	}
+	if r, ok := pageScope(scope); ok {
+		return r.set(s, scope, key, value)
+	}
+	if s.model == nil && (scope != "package" || !isManifestField(key) && !campaignFieldKey(key) && key != "source" && key != "map" && key != "makemission" && key != "makerow" && key != "addmaps" && key != copyModMapsKey && key != copyModMapsReplaceKey && key != "save" && key != modMoveOldKey && key != "output" && key != "folder" && key != startPathKey && key != "newmod" && key != "closemod" && key != "unpack" && key != "unpack-replace" && key != "publish" && key != "publish-save" && key != "publish-replace" && !isMissionTextKey(key) && !isModAssetKey(key)) {
+		if scope != "package" || !opensMod(scope, key, value) {
+			return nil, errors.New(s.inspector.word("editor.mod.nomap"))
+		}
+		if strings.TrimSpace(value) == "" {
+			return s.closeMod(true)
+		}
+		return s.openWorkspace(strings.TrimSpace(value))
+	}
+	if err := s.prepareWorkspace(); err != nil {
+		return nil, err
+	}
+	if err := s.inspector.modReadOnly(); err != nil && !opensMod(scope, key, value) {
+		return nil, err
+	}
+	if scope == "metadata" {
+		return s.setMapMetadata(key, value)
+	}
+	if scope == "pages" {
+		return s.setPageField(key, value)
+	}
+	if scope != "package" {
+		return nil, fmt.Errorf("unknown workspace %q", scope)
+	}
+	if key == "folder" {
+		return s.openOrCreateWorkspace(strings.TrimSpace(value))
+	}
+	if key == "folder-open" {
+		if strings.TrimSpace(value) == "" {
+			return s.closeMod(true)
+		}
+		return s.openWorkspace(strings.TrimSpace(value))
+	}
+	if key == "source" {
+		index, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil {
+			return nil, err
+		}
+		return s.openModMap(index, "")
+	}
+	if key == "map" {
+		index, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil {
+			return nil, err
+		}
+		return s.openMapEntry(index)
+	}
+	if isManifestField(key) {
+		d, err := s.setManifestField(key, value)
+		if s.inspector.mod == nil && (key == "id" || key == "title") {
+			s.checkpointForm()
+		}
+		return d, err
+	}
+	if (s.workspace.Package.Kind == mod.MissionCampaign || s.workspace.Package.Kind == mod.MissionReplace) && campaignFieldKey(key) {
+		return s.setCampaignField("campaign."+strconv.Itoa(s.workspace.Package.Number), key, value)
+	}
+	if next, handled, err := s.setModControl(key, value); handled {
+		return next, err
+	}
+	return s.changeWorkspace(func(w *editorWorkspaceState) error {
+		return s.editPackageField(w, key, value)
+	})
+}
+
+func (s *mapInspectionEdits) editPackageField(w *editorWorkspaceState, key, value string) error {
+	if err := s.fileMissionFixed(w); err != nil {
+		return err
+	}
+	if isMissionTextKey(key) {
+		return s.editMissionText(w, key, value)
+	}
+	p := &w.Package
+	if key == "key" {
+		return s.editMissionKey(w, value)
+	}
+	if key == "number" && s.inspector.mod != nil && w.Project != nil && w.Project.Selected >= 0 && w.Project.Selected < len(w.Project.Missions) {
+		m := w.Project.Missions[w.Project.Selected]
+		if m.Kind != mod.MissionReplace {
+			return s.placeMission(w, m.Number, missionPlacement{op: "number", number: value})
+		}
+	}
+	switch key {
+	case "AutoGetMission":
+		if v := strings.TrimSpace(value); v == "" || v == "0" {
+			p.AutoGetMission = nil
+		} else {
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil {
+				return errors.New(s.inspector.word("editor.graph.err.successor"))
+			}
+			p.AutoGetMission = &n
+		}
+	case "kind":
+		if value == "0" {
+			value = mod.MissionGuest
+		}
+		if value == "1" {
+			value = mod.MissionReplace
+		}
+		if value != mod.MissionGuest && value != mod.MissionReplace {
+			return errors.New(s.inspector.word("editor.mod.err.routekind"))
+		}
+		if value != p.Kind {
+			p.Kind = value
+			p.swapRoute()
+			if value == mod.MissionGuest && p.After == 0 && p.Guest == 0 && len(p.Party) == 0 {
+				s.defaultGuestRoute(p)
+			}
+		}
+	case "report":
+		return s.setReport(w, value)
+	case "route_color":
+		// The choice's value is 0 for the automatic colour, else the
+		// palette's index plus one.
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		names := mod.RouteColorNames()
+		if err != nil || n < 0 || n > len(names) {
+			return fmt.Errorf(s.inspector.word("editor.mod.err.range"), s.inspector.word("editor.mod.routecolor"), 0, len(names))
+		}
+		p.RouteColor = ""
+		if n > 0 {
+			p.RouteColor = names[n-1]
+		}
+	case "class", "sex":
+		word, ok := s.inspector.editorTables().heroWord(key, value)
+		if !ok {
+			return fmt.Errorf(s.inspector.word("editor.mod.err.packagefield"), key)
+		}
+		if key == "class" {
+			p.Class = word
+		} else {
+			p.Sex = word
+		}
+	default:
+		n, err := strconv.ParseInt(strings.TrimSpace(value), 0, 32)
+		maxValue, minValue := int64(65535), int64(1)
+		if key == "gold" {
+			maxValue, minValue = 1_000_000, 0
+		}
+		if err != nil || n < minValue || n > maxValue {
+			return fmt.Errorf(s.inspector.word("editor.mod.err.range"), s.inspector.modFieldLabel(key), minValue, maxValue)
+		}
+		switch key {
+		case "number":
+			p.Number = int(n)
+		case "after":
+			p.After = int(n)
+			if len(p.Party) == 0 && !p.MainParty {
+				if town, ok := s.modDestination(w); ok {
+					p.Chapter = town
+				}
+			}
+		case "guest":
+			p.Guest = int(n)
+		case "chapter":
+			p.Chapter = int(n)
+		case "gold":
+			p.Gold = int(n)
+		default:
+			return fmt.Errorf(s.inspector.word("editor.mod.err.packagefield"), key)
+		}
+	}
+	return nil
+}
+
+// editMissionKey renames the chosen mission row's key. The key, not the
+// number, names the mission to a save that waits on it, so a number change
+// keeps it; the mod's reader takes 1 to 32 of a-z, 0-9 and _, led by a
+// letter, and one row of a key in the mod.
+func (s *mapInspectionEdits) editMissionKey(w *editorWorkspaceState, value string) error {
+	d := w.Project
+	if d == nil || d.Selected < 0 || d.Selected >= len(d.Missions) {
+		return errors.New(s.inspector.word("editor.mod.err.nomission"))
+	}
+	value = strings.TrimSpace(value)
+	if !mod.ValidRecordKey(value) {
+		return errors.New(s.inspector.word("editor.mod.err.key"))
+	}
+	for i, m := range d.Missions {
+		if i != d.Selected && m.Key == value {
+			return fmt.Errorf(s.inspector.word("editor.mod.err.keytaken"), value, m.Number)
+		}
+	}
+	d.Missions[d.Selected].Key = value
+	return nil
+}
+
+func (s *mapInspectionEdits) setMapMetadata(key, value string) (*ui.InspectionDocument, error) {
+	return s.change(func(m *mapedit.Editor) (bool, error) {
+		before := m.Bytes()
+		var err error
+		switch key {
+		case "name":
+			var encoded []byte
+			encoded, err = m.TextField(alm.MapNameText).Encode(value)
+			if err == nil {
+				err = m.SetEncodedName(encoded)
+			}
+		case "description":
+			err = m.SetDescription(value)
+		default:
+			if !alm.HasMetaWords(m.Format()) {
+				return false, fmt.Errorf("unknown map metadata %q", key)
+			}
+			v, parseErr := strconv.ParseUint(strings.TrimSpace(value), 0, 32)
+			if parseErr != nil {
+				return false, wordCause(parseErr, "editor.err.rawmeta")
+			}
+			switch key {
+			case "angle":
+				err = m.SetAngle(math.Float32frombits(uint32(v)))
+			case "0c":
+				err = m.SetWord0C(uint32(v))
+			case "10":
+				err = m.SetWord10(uint32(v))
+			case "14":
+				err = m.SetWord14(uint32(v))
+			case "18":
+				err = m.SetBitmask(uint32(v))
+			case ui.ModeFieldKey:
+				err = m.SetWord70(uint32(v))
+			case "74":
+				err = m.SetWord74(uint32(v))
+			default:
+				return false, fmt.Errorf("unknown map metadata %q", key)
+			}
+		}
+		return err == nil && !bytes.Equal(before, m.Bytes()), err
+	})
+}
+
+func (s *mapInspectionEdits) currentPages() *mod.MissionPages {
+	p := s.inspector.editorPages(s.source)
+	if s.workspace == nil || p.Err != nil {
+		return p
+	}
+	var saved editorWorkspaceState
+	_ = json.Unmarshal(s.savedWorkspace, &saved)
+	for name, b := range s.workspace.Pages {
+		if before, exists := saved.Pages[name]; !exists || !bytes.Equal(before, b) {
+			p.Put(name, b, s.inspector.pageLanguage())
+		}
+	}
+	m := s.workspace.Package.mission(s.model.Bytes(), p.Files(), s.place())
+	m.Mod, m.DialogueFiles = p.Entry.Mod, s.workspace.dialogueFiles()
+	p.Entry = m
+	return p
+}
+
+// mission is the package's mission row for map b and its pages, the map at
+// place; the pages lie beside it, so the row names no texts folder.
+func (p editorPackageSpec) mission(b []byte, pages map[string][]byte, place mod.MissionPlace) mod.Mission {
+	m := mod.Mission{Mod: p.ID, File: mod.MissionsFile, Kind: p.Kind, Key: "map", Number: p.Number, Map: place.Map, MapBytes: bytes.Clone(b), TextFiles: pages}
+	if p.Kind != mod.MissionReplace {
+		m.After, m.Guest, m.Chapter, m.Gold, m.Carry = p.After, p.Guest, p.Chapter, p.Gold, mod.CarryJoin
+		m.Class, m.Sex = p.Class, p.Sex
+		m.Party = mod.CloneMission(mod.Mission{Party: p.Party}).Party
+		if len(m.Party) != 0 {
+			m.Guest, m.Chapter, m.Carry = 0, 0, ""
+		}
+	}
+	m.AutoGetMission, m.MainParty = p.AutoGetMission, p.MainParty
+	m.Report, m.ReportPlace, m.RouteColor = p.Report, p.ReportPlace, p.RouteColor
+	return m
+}
+
+// missionPlace is where the map from source goes in a mod: the place rule
+// under the stem of the source map's file name, a new map's stem "map", with
+// .almx when the map holds the extended record.
+func missionPlace(source string, extended bool) mod.MissionPlace {
+	if ui.ParseMapSource(source).Kind == ui.SourceNew {
+		source = ""
+	}
+	return mod.PlaceMission(mod.MissionStem(source), extended)
+}
+
+// place is missionPlace of the open map.
+func (s *mapInspectionEdits) place() mod.MissionPlace {
+	return missionPlace(s.source, s.model != nil && s.model.Extended())
+}
+
+// packageProtected is what test play and Save mod package must not overlap.
+// The digest, pack and package save walk the selected mod folder.
+func (s *mapInspectionEdits) packageProtected() []packageGuard {
+	var out []packageGuard
+	if input, ok := mapHostPath(ui.ParseMapSource(s.source), s.inspector.archives); ok && s.source != "" {
+		out = append(out, packageGuard{dir: filepath.Dir(input), name: wordRef("editor.err.tp.guard.map")})
+	}
+	if s.inspector.mod != nil {
+		out = append(out, packageGuard{dir: s.inspector.mod.dir, name: wordRef("editor.err.tp.guard.mod"), walked: true})
+	}
+	return out
+}
+
+// contextDraft is the part of the project the mod's context reads from its
+// drafts, each file named with its bytes: the files mod.RebuildsContext
+// names. A change of it builds the context again.
+func (w *editorWorkspaceState) contextDraft() []byte {
+	if w == nil || w.Project == nil {
+		return nil
+	}
+	holds := func(rel string) bool { _, ok := w.Project.Files[rel]; return ok }
+	var b bytes.Buffer
+	for _, name := range slices.Sorted(maps.Keys(w.Project.Files)) {
+		if !mod.RebuildsContext(name, holds) {
+			continue
+		}
+		v := w.Project.Files[name]
+		fmt.Fprintf(&b, "%s\x00%d\x00%t\x00", name, len(v), v == nil)
+		b.Write(v)
+	}
+	return b.Bytes()
+}

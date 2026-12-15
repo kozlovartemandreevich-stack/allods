@@ -1,0 +1,742 @@
+package game
+
+import (
+	"againrom/pkg/formats/alm"
+	"againrom/pkg/mapload"
+	"againrom/pkg/random"
+	"againrom/pkg/render/terrain"
+	"againrom/pkg/sim"
+	"againrom/pkg/ui"
+)
+
+// missionRequest is one mission entry: which mission, with whom, over which
+// town, and whether it starts fresh, resumes a native save (snap) or resumes
+// an original save (prepare).
+type missionRequest struct {
+	n                 int
+	party             []mapload.PartyMember
+	snap              *Snapshot
+	initialPurse      *uint32
+	prepare           func(*alm.Map) (*originalFog, error)
+	activate          *func()
+	units             *terrain.UnitSet
+	difficulty        mapload.Difficulty
+	town              *Town
+	projectileCounter uint16
+	// hero is who the mission's main hero is, built once at entry.
+	hero missionHero
+	// fill is what whoever filled the request supplies: the campaign for a
+	// mission, the multiplayer session for its loose map.
+	fill mapEntry
+}
+
+// mapEntry is the values and the few services a map entry takes from its
+// filler. The entry has one body for each step and never asks which filler
+// wrote it.
+type mapEntry struct {
+	// source is the map's file; empty, the campaign's mission number names it.
+	source string
+	// party says what a fresh entry does with the party it was given.
+	party     partyRule
+	mapFile   mapFileRule
+	fall      fallRule
+	buildings buildingRule
+	exit      ui.GameMenuExit
+	// outposts is the type-10 pass a fresh entry runs over its world; nil
+	// leaves the map's own declarations.
+	outposts *sim.OutpostMap
+	// local says what a fresh entry does with the Player at the local slot.
+	local localRule
+	// bank says whether a new game's candidate is seated with the bank.
+	bank bankRule
+	// advance is the filler's end for the map's notices over the driver's.
+	advance func(ports missionPorts, n int, ms *Mission, driver ui.MapAdvance) ui.MapAdvance
+	// guests are the guest starts of the filler; a filler with none supplies
+	// noGuests.
+	guests guestSeats
+}
+
+// guestSeats are the guest starts an entry asks of its filler.
+type guestSeats interface {
+	// candidate seats a new game's candidate before the entry builds over it.
+	candidate(c *restoreCandidate, r *missionRequest) error
+	// party seats the party the entry starts with.
+	party(r *missionRequest) error
+}
+
+// noGuests is the guest starts of a filler that has no guest mission.
+type noGuests struct{}
+
+func (noGuests) candidate(*restoreCandidate, *missionRequest) error { return nil }
+func (noGuests) party(*missionRequest) error                        { return nil }
+
+// localRule says what a fresh entry does with the local slot's Player.
+type localRule uint8
+
+const (
+	// localAuthored keeps the control word the map authored.
+	localAuthored localRule = iota
+	// localHuman makes the Player a human participant, whatever control word
+	// the map authored for it.
+	localHuman
+)
+
+type mapFileRule uint8
+
+const (
+	mapInContainer mapFileRule = iota
+	mapLooseFile
+)
+
+type partyRule uint8
+
+const (
+	partyHired partyRule = iota
+	partyKept
+)
+
+type bankRule uint8
+
+const (
+	bankOwn bankRule = iota
+	bankSeated
+)
+
+// admit names the map and its difficulty.
+func (e mapEntry) admit(rules campaignService, r missionRequest) (string, mapload.Difficulty, error) {
+	if e.source == "" {
+		return admitMission(rules, r.town, r.n, !r.fresh(), r.difficulty)
+	}
+	diff, err := campaignDifficulty(int64(r.difficulty))
+	return e.source, diff, err
+}
+
+// hire is the party a fresh entry starts with, from the one it was given.
+func (e mapEntry) hire(rules campaignService, files *gameFiles, r missionRequest, table *mapload.Table) ([]mapload.PartyMember, error) {
+	if e.party == partyKept {
+		return r.party, nil
+	}
+	return enterHires(rules, files, r.party, r.town, table)
+}
+
+// declareOutposts runs the type-10 pass a fresh entry's values name.
+func (e mapEntry) declareOutposts(w *sim.World) {
+	if e.outposts != nil {
+		w.DeclareOutposts(*e.outposts)
+	}
+}
+
+// seatLocalHuman sets the control word of the Player at the local slot to the
+// human value when the entry asks for it and the world holds a Players record.
+// A multiplayer map authors that slot as a computer's, which leaves no unit
+// of the party's side to keep the computer Groups' activity gate open.
+func (e mapEntry) seatLocalHuman(w *sim.World) error {
+	if e.local != localHuman {
+		return nil
+	}
+	players, ok := w.CurrentPlayers()
+	if !ok {
+		return nil
+	}
+	for _, p := range players {
+		if p.Slot == sim.SelfSlot {
+			return w.SetPlayerParticipant(p.ID, 0)
+		}
+	}
+	return nil
+}
+
+// advances wraps the driver's notices with what the map's end does next.
+func (e mapEntry) advances(ports missionPorts, n int, ms *Mission, driver ui.MapAdvance) ui.MapAdvance {
+	return e.advance(ports, n, ms, driver)
+}
+
+// campaignAdvance is the campaign's end: the successor through the entry's ports.
+func campaignAdvance(ports missionPorts, n int, ms *Mission, driver ui.MapAdvance) ui.MapAdvance {
+	return ports.advance(n, ms, driver)
+}
+
+// seatCandidate seats a new game's candidate before the entry builds over it.
+func (e mapEntry) seatCandidate(c *restoreCandidate, r *missionRequest) error {
+	if e.bank == bankSeated {
+		c.town.second = newSecondCampaign()
+	}
+	return e.guests.candidate(c, r)
+}
+
+// seatParty seats the party the entry starts with.
+func (e mapEntry) seatParty(r *missionRequest) error {
+	return e.guests.party(r)
+}
+
+type fallRule uint8
+
+const (
+	fallDefeats fallRule = iota
+	fallReturns
+)
+
+type buildingRule struct {
+	visits bool
+	dealt  func(mw *mapWorld)
+	// awarded runs after a step in which a unit of the player gained
+	// experience.
+	awarded func(mw *mapWorld)
+}
+
+// fresh is a mission started rather than resumed.
+func (r missionRequest) fresh() bool { return r.snap == nil && r.prepare == nil }
+
+// dealNothing is the campaign's building deal: its shops keep their own stock.
+func dealNothing(*mapWorld) {}
+
+// campaignEntry is the campaign's fill: the map mission n names, the hire
+// moment, the campaign's successor on a finished mission, and the guest
+// starts the front end supplies.
+func campaignEntry(guests guestSeats) mapEntry {
+	return mapEntry{
+		source:    "",
+		party:     partyHired,
+		mapFile:   mapInContainer,
+		fall:      fallDefeats,
+		buildings: buildingRule{visits: false, dealt: dealNothing, awarded: dealNothing},
+		exit:      ui.GameMenuExitToMain,
+		outposts:  nil,
+		local:     localAuthored,
+		bank:      bankOwn,
+		advance:   campaignAdvance,
+		guests:    guests,
+	}
+}
+
+// sessionEntry is a multiplayer session's fill: its loose map, no hires, and
+// the session's own end for the map's notices. It seats no town or guest.
+func sessionEntry(s *mapSession) mapEntry {
+	bank := bankOwn
+	if s.bank {
+		bank = bankSeated
+	}
+	return mapEntry{
+		source:    s.entry.Source,
+		party:     partyKept,
+		mapFile:   mapLooseFile,
+		fall:      fallReturns,
+		buildings: buildingRule{visits: true, dealt: s.autosave, awarded: s.awarded},
+		exit:      ui.GameMenuExitLeavesMap,
+		outposts:  &sim.OutpostMap{Rule: sim.SessionOutpostRule},
+		local:     localHuman,
+		bank:      bank,
+		advance: func(_ missionPorts, _ int, ms *Mission, driver ui.MapAdvance) ui.MapAdvance {
+			return s.advance(ms, driver)
+		},
+		guests: noGuests{},
+	}
+}
+
+// missionPorts are the services a mission entry reaches, each through the
+// narrowest thing that names it, so the entry sequence is the same whichever
+// implementation is supplied. No port is the FrontEnd or a view of it.
+type missionPorts struct {
+	// audio is everything the entry asks of sound.
+	audio missionAudio
+	// install is what the entry reads from the install.
+	install missionInstall
+	// profile is the player's stored game options the entry applies.
+	profile missionProfile
+	// session is the campaign state the entry commits to.
+	session *CampaignSession
+	// display is the viewer settings the entry copies onto the map screen.
+	display missionDisplay
+	// art resolves the install's words, fonts and pictures for the viewer.
+	art func() viewerArt
+	// cityBase reads the open town's city graph for the party, the one part
+	// of a mission start that needs the whole game state.
+	cityBase cityBaseFunc
+	// advance wraps the driver's own advance seam with what a finished
+	// mission does next: the party carry, the successor and the screen change.
+	advance func(n int, ms *Mission, advance ui.MapAdvance) ui.MapAdvance
+	// random is the session's random service; in original mode a fresh
+	// mission's placement and World continue its shared stream.
+	random *random.Service
+	// campaign is the campaign service of the install's profile; none is the
+	// first game's.
+	campaign campaignService
+	// files are the game files row of the install's profile; none is the
+	// first game's.
+	files       *gameFiles
+	projectiles *projectileCounter
+}
+
+// rules is the entry's campaign service.
+func (p missionPorts) rules() campaignService {
+	if p.campaign == nil {
+		return firstCampaignRules{}
+	}
+	return p.campaign
+}
+
+// gameFiles is the entry's game files row.
+func (p missionPorts) gameFiles() *gameFiles {
+	if p.files == nil {
+		return &firstGameFiles
+	}
+	return p.files
+}
+
+// missionInstall is every read a mission entry makes of the install. The
+// production implementation is installMission.
+type missionInstall interface {
+	// missionTable is the definition table the mission is started over.
+	missionTable() *mapload.Table
+	constructCurrentBuildings(ms *Mission) error
+	// decodeMission reads and decodes the map at addr into a viewer: a
+	// loose map file when loose, else a container entry.
+	decodeMission(addr string, loose bool) (*MapView, error)
+	// nameJoinedRoster resolves the displayed names and bodies of the roster
+	// a map supplies.
+	nameJoinedRoster(ms *Mission)
+	// loadPartyBodies loads every party member's body art.
+	loadPartyBodies(ms *Mission, units *terrain.UnitSet)
+	// openMissionDriver builds the mission's driver over the started mission.
+	openMissionDriver(ms *Mission, units *terrain.UnitSet, v *ui.Viewer) *mapWorld
+	// missionProjectiles is the spell art bundle the driver draws with.
+	missionProjectiles() *terrain.EffectSet
+	// missionBriefing is the objectives text of mission n.
+	missionBriefing(n int) string
+}
+
+// missionProfile is the player's stored game options a mission entry applies.
+// The production implementation is PersistenceContext.
+type missionProfile interface {
+	applyFreshGameOptions(mw *mapWorld, incoming []mapload.PartyMember) error
+	cycleRetreat(mw *mapWorld)
+}
+
+// missionDisplay is the viewer settings a mission entry copies onto the map
+// screen.
+type missionDisplay struct {
+	pathfinding        bool
+	graphics           ui.GraphicsOptions
+	textSmoothing      bool
+	deterministicFrame bool
+	chicken            bool
+	smoothRegen        bool
+}
+
+// enterMission builds the complete map screen for one mission and returns the
+// seams the map screen runs it through. It performs every fallible step and
+// commits nothing itself: the live-driver assignment goes to r.activate when
+// that is set, and runs here otherwise. The sequence is admit, decode, audio,
+// start, seat the world, dress the viewer, open the driver, settle what a
+// resume restores, commit, and install the seams.
+func enterMission(r missionRequest, ports missionPorts) (preparedMap, error) {
+	if r.fresh() {
+		r.projectileCounter = ports.projectiles.value()
+	}
+	addr, diff, err := r.fill.admit(ports.rules(), r)
+	if err != nil {
+		return preparedMap{}, err
+	}
+	if r.fresh() {
+		r.party, err = r.fill.hire(ports.rules(), ports.gameFiles(), r, ports.install.missionTable())
+		if err != nil {
+			return preparedMap{}, err
+		}
+	}
+	mv, err := ports.install.decodeMission(addr, r.fill.mapFile == mapLooseFile)
+	if err != nil {
+		return preparedMap{}, err
+	}
+	ports.audio.attach(mv.Viewer)
+	audioReady := false
+	defer func() {
+		if !audioReady {
+			ports.audio.release(mv.Viewer)
+		}
+	}()
+	// The guest record is the request's town's: a new game's candidate town
+	// holds it before the session adopts that town.
+	town := r.town
+	if town == nil {
+		town = ports.session.Town
+	}
+	r.hero = newMissionHero(ports.install.missionTable(),
+		town.missionIdentity(r.n, tableMissions(ports.install.missionTable())))
+	ms, fog, err := startMission(r, mv, addr, diff, ports)
+	if err != nil {
+		return preparedMap{}, err
+	}
+	if r.fresh() {
+		r.fill.declareOutposts(ms.World)
+		if err := r.fill.seatLocalHuman(ms.World); err != nil {
+			return preparedMap{}, err
+		}
+	}
+	err = seatWorld(r, ports.rules(), ports.install.missionTable(), ms, mv.Viewer)
+	if err != nil {
+		return preparedMap{}, err
+	}
+	ms.World.SetBuildingVisits(r.fill.buildings.visits, ms.Start.IDs)
+	mv.Viewer.SetMissionCutscene(r.n)
+	// The install words, fonts and pictures reach the viewer before openMission
+	// builds the initial inventory descriptions. ui.flow.enter writes the words
+	// again when an App adopts the viewer, but MissionOpener is also a
+	// production headless seam and its returned viewer and mapWorld must not
+	// expose authored English in that interval.
+	ports.art().apply(mv.Viewer)
+
+	// The view opens on the party rather than on the map's top-left corner. It
+	// is ARMED here and applied when a view size is first adopted, because the
+	// extent is a fraction of a window nobody has yet measured — this door
+	// runs before the run loop starts.
+	mv.Viewer.SetStartView(startViewCell(ms.Start))
+	if r.fresh() {
+		mv.Viewer.SetSAVStartView(startViewCell(ms.Start))
+	}
+
+	// THE ARCHIVE SET IS WHERE THE MISSION'S WORDS COME FROM, handed to the
+	// driver here rather than reached for there: the tier that owns the
+	// world opens nothing, and a driver that went looking for an install
+	// itself would give one mission two behaviours depending on when it ran.
+	mw := ports.install.openMissionDriver(ms, r.units, mv.Viewer)
+	ports.dressWorld(mw)
+	mw.mission.hero = r.hero
+	mw.projectileCounter = ports.projectiles
+	mw.cheats.difficulty = diff
+	mw.cheats.campaign = ports.rules().chatCampaign(r.town)
+	mw.mission.fall = r.fill.fall
+	mw.mission.buildings = r.fill.buildings
+	mv.Viewer.SetGameMenuContext(func() ui.GameMenuContext {
+		ctx := gameMenuContext(mw, true, ports.install.missionBriefing(r.n))
+		ctx.Exit = r.fill.exit
+		ctx.LeaveToTown = ports.session.canLeaveMission(r.n, mw.world)
+		return ctx
+	})
+	// THE PROJECTILE ART, assigned here rather than passed through the mission
+	// door: that door already takes seven arguments, and the bundle is a fact
+	// about the INSTALL rather than about the mission — one load serves
+	// every mission this front end opens. A driver that is never given one
+	// draws no spell art.
+	mw.projectiles = ports.install.missionProjectiles()
+	mw.bindFlightInputs()
+	if err := settleMission(r, mw, mv.Viewer, ms, fog, ports.profile); err != nil {
+		return preparedMap{}, err
+	}
+	if placements := ports.gameFiles().innPlacements; placements != nil {
+		mw.observeVisits(placements(ms.Map, ports.install.missionTable()).Bind(mw.world))
+	}
+	// The first game's mission start runs one session step itself after the map
+	// load, so the mission is entered at sub-tick 1 and the first frame follows
+	// it (SESS-086).
+	if _, hasClock := mw.world.SessionClock(); hasClock && r.fresh() {
+		mw.tick()
+	}
+	if ports.display.chicken {
+		mw.launchUnlock(r.fresh())
+	}
+	// Commit fresh selection with the driver; LOAD keeps its validated campaign.
+	commitDriver := func() {
+		if r.fresh() {
+			seedProjectileCounter(ms.World, mw.files(), ports.projectiles.value())
+		}
+		if r.fresh() && r.town != nil && r.town.progress != nil && !r.town.missionIdentity(r.n, tableMissions(ports.install.missionTable())).guest {
+			r.town.selectMission(r.n)
+			// The party now stands on the mission's map object (SAV-1331).
+			r.town.progress.firstMapPoint = false
+		}
+		releaseWorldAudio(ports.audio, ports.session.activateLive(ports.rules(), mw,
+			ports.session.Town.missionIdentity(r.n, tableMissions(ports.install.missionTable())), ms.Party))
+		mw.mission.resumed = r.snap != nil || r.prepare != nil
+	}
+	if r.activate == nil {
+		commitDriver()
+	} else {
+		*r.activate = commitDriver
+	}
+	pace := ports.bindSeams(mw, mv.Viewer)
+	audioReady = true
+	advance := r.fill.advances(ports, r.n, ms, mw.advanceNotice)
+	return preparedMap{viewer: mv.Viewer, tick: pace, order: mw.enqueue, cadence: mw.setCadenceMode,
+		affect: mw.affect, advance: advance, attack: mw.attackOrCast,
+		grab: mw.grab, stance: mw.stance, march: mw.march}, nil
+}
+
+// dressWorld sets the launch and display options on an opened world and its
+// view. Every map screen, a mission or a map-list map, takes them here.
+func (p missionPorts) dressWorld(mw *mapWorld) {
+	mw.world.SetSmoothRegen(p.display.smoothRegen)
+	p.audio.wireReplies(mw)
+	mw.view.SetPathfinding(p.display.pathfinding)
+	mw.view.SetGraphicsOptions(p.display.graphics)
+	mw.view.SetTextSmoothing(p.display.textSmoothing)
+}
+
+// bindSeams connects the viewer's sinks and sounds to the world and returns
+// the tick that advances it. Every map screen takes them here.
+func (p missionPorts) bindSeams(mw *mapWorld, v *ui.Viewer) ui.MapTick {
+	p.audio.wireEffects(mw, v)
+	v.SetAutocastSink(mw.setAutocast)
+	v.SetWeaponSwapSink(mw.swapWeapons)
+	v.SetHeroReturnSink(mw.returnHero)
+	v.SetQuickSpells(&p.session.quickSpells)
+	v.SetFormationSink(mw.cycleFormation)
+	v.SetDefendSink(mw.defend)
+	mw.restoreStructureUseMetadata(p.install.missionTable())
+	v.SetStructureUseSink(mw.useStructure)
+	v.SetRetreatSink(func() { p.profile.cycleRetreat(mw) })
+	v.SetPlayerRetreatSink(mw.playerRetreat)
+	v.SetEntities(mw.entityDraws())
+	if p.display.deterministicFrame {
+		return mw.deterministicFrame
+	}
+	return mw.paced
+}
+
+// entryMember is member as a fresh start mints him: his holdings made
+// explicit, and a member with no carried state, constructed for this
+// mission, wearing the Spell the template equip builds.
+func entryMember(member mapload.PartyMember, table *mapload.Table) mapload.PartyMember {
+	out := mapload.MaterializePartyCarry(member, table)
+	worn := out.Carry.EquippedItems[:]
+	if member.Carry == nil {
+		joinedWornSpells(worn, table)
+	} else {
+		for slot := range worn {
+			if worn[slot].SourceEquipment.Class == 0 {
+				joinedWornSpells(worn[slot:slot+1], table)
+			}
+		}
+	}
+	return out
+}
+
+// startMission turns the decoded map into a started mission and grants what
+// entering it grants. A resume's positions are written into the map first, in
+// the one window where its unit records are still records.
+func startMission(r missionRequest, mv *MapView, addr string, diff mapload.Difficulty, ports missionPorts) (*Mission, *originalFog, error) {
+	table := ports.install.missionTable()
+	// THE ORIGINAL SAVE'S POSITIONS ARE WRITTEN INTO THE MAP HERE, in the
+	// one window where the map's unit records are still records: after the
+	// decode that produced them and before the start that turns them into
+	// world entities.
+	var fog *originalFog
+	// The placements before any withdrawal, as the speakers read them.
+	var authored []alm.Unit
+	if mv.Map != nil {
+		authored = mv.Map.Units
+	}
+	if r.prepare != nil {
+		var err error
+		if fog, err = r.prepare(mv.Map); err != nil {
+			return nil, nil, err
+		}
+	}
+	if r.snap != nil {
+		// An imported mission removed its party's former ALM placements
+		// before assigning entity IDs. Rebuild that same placement set
+		// before native World bytes replace the temporary world; otherwise
+		// party IDs and the person roster name different saved entities.
+		withdrawSavedPartyPlacements(mv.Map, r.party)
+	}
+	entryParty := r.party
+	if r.fresh() {
+		// A fresh start drops the placements the original loader refuses.
+		// A resume rebuilds its placement set from the saved actors.
+		mapload.WithdrawBorderPlacements(mv.Map)
+		town := r.town
+		if town == nil {
+			town = ports.session.Town
+		}
+		row := rowAdjust{list: town.missionIdentity(r.n, tableMissions(table)).adjust(), hero: heroKey(ports.session.Carried)}
+		var err error
+		if entryParty, authored, table, err = placeParty(mv.Map, table, r.party, authored, row); err != nil {
+			return nil, nil, err
+		}
+		for i, member := range entryParty {
+			entryParty[i] = entryMember(member, table)
+		}
+	}
+	var draws *sim.Draws
+	if r.fresh() {
+		draws = missionRandom(ports.random)
+	}
+	// A World built from the map alone, a fresh start or a prepared map that
+	// loads no document, holds the start construction: one kind of World.
+	constructed := r.fresh() || r.snap == nil && fog == nil
+	if !constructed && table != nil {
+		// A resumed World takes its cell planes from what it loads, never
+		// from a construction it would then replace.
+		loaded := *table
+		loaded.GuestHero = r.hero.traits()
+		loaded.DocumentCellPlanes = true
+		table = &loaded
+	} else if table != nil {
+		started := *table
+		started.GuestHero = r.hero.traits()
+		started.StartSlots = true
+		if r.fresh() {
+			// A companion record won in a mod mission and still waiting joins
+			// on the map that hands him over, minted from that record.
+			for _, member := range r.town.waitingCompanions() {
+				started.Waiting = append(started.Waiting, entryMember(member, table))
+			}
+		}
+		table = &started
+	}
+	ms, err := startMissionFromWith(mv.Map, addr, r.n, table, diff, entryParty, draws)
+	if err != nil {
+		return nil, nil, err
+	}
+	ms.authoredUnits = authored
+	ports.install.nameJoinedRoster(ms)
+	if r.fresh() {
+		if err := seedCurrentCityObjects(ms, r.town, table, ports.cityBase); err != nil {
+			return nil, nil, err
+		}
+	}
+	if constructed {
+		// SAV-ID-015: the party takes the first runtime ids, the map's
+		// Buildings the next in map order, then its other actors.
+		ms.World.InsertActorRuntimeIDs(ms.Start.IDs)
+		if err := ports.install.constructCurrentBuildings(ms); err != nil {
+			return nil, nil, err
+		}
+		var rest []sim.EntityID
+		for _, e := range ms.World.Entities() {
+			rest = append(rest, e.ID)
+		}
+		ms.World.InsertActorRuntimeIDs(rest)
+		ms.World.InsertSackRuntimeIDs()
+	}
+	if r.fresh() {
+		for i, id := range ms.Start.IDs {
+			if i >= len(ms.Party) || ms.Party[i].Carry == nil {
+				continue
+			}
+			if e, ok := ms.World.Entity(id); ok {
+				ms.Party[i].Carry.NativeHistory = mapload.CaptureNativeCarryHistory(e)
+			}
+		}
+	}
+	// THE CAMPAIGN GRANTS ITS DOCUMENTS AT MISSION ENTRY (REG-SCN-097,
+	// MISSION-DOC-021). The registry's AddTextDocument and AddPictureDocument
+	// keys are per-`[Mission<n>]` section, and the original reads the
+	// collection back in its two mission-entry routines, so entering the
+	// mission is where the append belongs.
+	//
+	// IT IS HERE, AFTER THE MISSION HAS STARTED, so a mission that failed
+	// to load grants nothing. The append is idempotent twice over: it
+	// refuses a mission number no higher than the last one it ran for
+	// (REG-SCN-097's own "only grows" guard, Medium — Town.CollectDocuments
+	// states the grade), and it deduplicates on the (value, kind) pair.
+	// A resumed save carries its own mission number, so re-entering the
+	// mission a save was taken in re-grants nothing.
+	r.town.CollectDocuments(r.n)
+	// The original session lands as soon as the map has become a world, before
+	// openMission below constructs NewAnnouncer and before a gameplay tick can
+	// run. The same post-start carrier then restores equipment for actors which
+	// are not persistent party members (hired mission actors are the shipped
+	// case). Any refusal returns before this candidate can become the live map.
+	if fog != nil && fog.after != nil {
+		if err := fog.after(ms); err != nil {
+			return nil, nil, err
+		}
+	}
+	// Every party member's saved or newly assembled body must exist before
+	// openMission takes its tick-zero art snapshot. Startup used to preload
+	// only the process's default hero in NewFrontEnd. A restored hero with a
+	// different saved appearance, and an AddHero companion, therefore opened
+	// through the naked class fallback and was repainted only after a paced
+	// refresh. Loading the exact body already carried by each PartyMember
+	// preserves identity and makes the first visible frame the saved/new
+	// member rather than a template-shaped intermediate.
+	ports.install.loadPartyBodies(ms, r.units)
+	return ms, fog, nil
+}
+
+// seatWorld puts the world the mission runs in its starting state: a native
+// resume substitutes the saved world, anything else is seeded with the
+// between-mission purse.
+func seatWorld(r missionRequest, rules campaignService, table *mapload.Table, ms *Mission, v *ui.Viewer) error {
+	if err := seatWorldCarriers(entrySeat, carrierSeat{r: r, rules: rules, table: table, ms: ms}); err != nil {
+		return err
+	}
+	if r.fresh() {
+		seedProjectileCounter(ms.World, tableFiles(table), r.projectileCounter)
+	}
+	// THE SAVED WORLD REPLACES THE STARTED ONE HERE, between the start
+	// and openMission (0143 plan D-2): the driver below is then built
+	// over the resumed world exactly as it is built over a fresh one,
+	// and every id the mission already handed out still names the world
+	// the driver will run.
+	if r.snap != nil {
+		if err := resumeWorld(ms, r.snap, table); err != nil {
+			return err
+		}
+		// A fresh viewer has no prior scheduled cache. Restore the native
+		// save's last cadence before openMission projects its current tick.
+		v.RestoreScheduledLightClock(ms.World.Tick())
+		return nil
+	}
+	if _, hasClock := ms.World.SessionClock(); hasClock && !r.fresh() {
+		// DIV-779: original SAV does not establish the incoming light
+		// cache. Choose the standard scheduled cache at its retained S,
+		// matching native continuation without an invented world tick.
+		v.RestoreScheduledLightClock(ms.World.Tick())
+	}
+	mapload.BindFlightInputs(ms.World, table)
+	return nil
+}
+
+// settleMission applies what a resume restores on top of the opened driver:
+// the residue, the explored map, the application state and the camera of a
+// native save, the explored map and action view of an original save, the
+// fresh-game options of a new start, and the disclosure of an older byte form.
+func settleMission(r missionRequest, mw *mapWorld, v *ui.Viewer, ms *Mission, fog *originalFog, profile missionProfile) error {
+	// THE RESIDUE IS APPLIED LAST (0143 plan D-3): after the
+	// constructor's own tick-0 push, so the restored exploration is what
+	// the first frame draws.
+	if r.snap != nil {
+		mw.applyResidue(r.snap.Residue)
+	}
+	// THE ORIGINAL SAVE'S EXPLORED MAP GOES IN HERE, beside the residue and on
+	// the residue's own timing: after the constructor's tick-0 push, so the
+	// first frame draws the ground the save had already uncovered rather than
+	// the freshly opened map's.
+	if fog != nil {
+		applied := mw.applyExplored(fog.cols, fog.rows, fog.cells)
+		if fog.done != nil {
+			fog.done(applied)
+		}
+	}
+	if err := seatWorldCarriers(settleSeat, carrierSeat{r: r, ms: ms, mw: mw}); err != nil {
+		return err
+	}
+	var application *SnapshotApplicationState
+	if r.snap != nil {
+		application = r.snap.ApplicationState
+	}
+	// A snapshot with no application record carries the camera on its own,
+	// and so does one whose record is the local-only game-option form, whose
+	// own restore deliberately leaves camera, selection and spell alone.
+	// A camera outside its range must not stop a map from opening: it is
+	// where the player was looking, not game state, so a rejected value
+	// keeps the map's start position, which is what happened before the
+	// field existed.
+	if r.snap != nil && r.snap.CameraSet && mw.view != nil && (application == nil || application.LocalOnly) {
+		_ = mw.view.RestoreCamera(r.snap.CameraX, r.snap.CameraY, r.snap.CameraZoom)
+	}
+	if r.fresh() {
+		if err := profile.applyFreshGameOptions(mw, ms.Party); err != nil {
+			return err
+		}
+		if len(mw.pending) != 0 {
+			mw.rememberApplicationFormation(int32(mw.formationSetting()))
+		}
+		if mw.files().missionHeroSelected && len(ms.Start.IDs) > 0 && v.SelectUnit(uint32(ms.Start.IDs[0])) {
+			mw.push()
+		}
+		v.HoldMinimapContent()
+	}
+	return nil
+}

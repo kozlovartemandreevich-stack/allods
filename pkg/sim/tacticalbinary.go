@@ -1,0 +1,142 @@
+package sim
+
+import (
+	"encoding/binary"
+	"fmt"
+	"slices"
+)
+
+const tacticalFormVersion byte = 101
+
+func (w *World) defaultActorTraversal() []EntityID {
+	var ids []EntityID
+	for _, e := range w.entities {
+		if !e.OffMap {
+			ids = append(ids, e.ID)
+		}
+	}
+	return ids
+}
+
+func (w *World) tacticalFault() error {
+	if w.actorTraversal != nil {
+		check := *w
+		if err := check.RestoreActorTraversal(w.actorTraversal); err != nil {
+			return err
+		}
+	}
+	for _, e := range w.entities {
+		r := e.Retreat
+		if r == (RetreatContinuation{}) {
+			continue
+		}
+		if !r.Known || r.Progress > 4 || e.ActorState != actorStateRetreat && e.PendingOrder.Kind == PendingNone ||
+			r.Pending && (r.X < 0 || r.Y < 0 || r.X >= w.bounds.Width || r.Y >= w.bounds.Height) {
+			return fmt.Errorf("sim: invalid Retreat continuation for actor %d", e.ID)
+		}
+	}
+	return nil
+}
+
+func (w *World) appendTactical(b []byte) []byte {
+	ids := w.actorTraversalIDs()
+	traversal := !slices.Equal(ids, w.defaultActorTraversal())
+	count := 0
+	for _, e := range w.entities {
+		if e.Retreat != (RetreatContinuation{}) {
+			count++
+		}
+	}
+	if !traversal && count == 0 {
+		return b
+	}
+	ws := beginWrapper(b)
+	if traversal {
+		b = append(b, 1)
+	} else {
+		b = append(b, 0)
+		ids = nil
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(ids)))
+	for _, id := range ids {
+		b = binary.LittleEndian.AppendUint32(b, uint32(id))
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(count))
+	for _, e := range w.entities {
+		r := e.Retreat
+		if r == (RetreatContinuation{}) {
+			continue
+		}
+		flags := byte(1)
+		if r.Pending {
+			flags |= 2
+		}
+		if r.Failure {
+			flags |= 4
+		}
+		if r.Complete {
+			flags |= 8
+		}
+		b = binary.LittleEndian.AppendUint32(b, uint32(e.ID))
+		b = append(b, flags, r.Progress, r.Counter, 0)
+		b = binary.LittleEndian.AppendUint32(b, uint32(r.X))
+		b = binary.LittleEndian.AppendUint32(b, uint32(r.Y))
+	}
+	return endWrapper(b, ws, tacticalFormVersion)
+}
+
+func (w *World) unmarshalTactical(data []byte, proof formProof) error {
+	fail := func() error { return fmt.Errorf("malformed tactical continuation") }
+	env, ok := readWrapper(data, tacticalFormVersion)
+	payload := env.section()
+	span := uint64(len(payload))
+	if !ok || span < 9 {
+		return fail()
+	}
+	if payload[0] > 1 {
+		return fail()
+	}
+	count := uint64(binary.LittleEndian.Uint32(payload[1:]))
+	if count > 65535 || 9+4*count > span || payload[0] == 0 && count != 0 {
+		return fail()
+	}
+	retreatAt := 5 + 4*int(count)
+	retreats := uint64(binary.LittleEndian.Uint32(payload[retreatAt:]))
+	if retreats > 65535 || 9+4*count+16*retreats != span {
+		return fail()
+	}
+	next := *w
+	if err := next.unmarshalForm(env.base(), proof); err != nil {
+		return err
+	}
+	if payload[0] == 1 {
+		ids := make([]EntityID, count)
+		for i := range ids {
+			ids[i] = EntityID(binary.LittleEndian.Uint32(payload[5+4*i:]))
+		}
+		if err := next.RestoreActorTraversal(ids); err != nil {
+			return fail()
+		}
+	}
+	var prior EntityID
+	for i := uint64(0); i < retreats; i++ {
+		o := retreatAt + 4 + 16*int(i)
+		id := EntityID(binary.LittleEndian.Uint32(payload[o:]))
+		flags := payload[o+4]
+		index := indexOfEntity(next.entities, id)
+		if index < 0 || i > 0 && id <= prior || flags&1 == 0 || flags > 15 || payload[o+7] != 0 {
+			return fail()
+		}
+		prior = id
+		next.entities[index].Retreat = RetreatContinuation{Known: true, Pending: flags&2 != 0, Failure: flags&4 != 0, Complete: flags&8 != 0,
+			Progress: payload[o+5], Counter: payload[o+6], X: int32(binary.LittleEndian.Uint32(payload[o+8:])), Y: int32(binary.LittleEndian.Uint32(payload[o+12:]))}
+	}
+	if err := next.tacticalFault(); err != nil {
+		return fail()
+	}
+	if !next.marshalsTo(data, proof) {
+		return fail()
+	}
+	*w = next
+	return nil
+}

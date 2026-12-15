@@ -1,0 +1,457 @@
+package game
+
+import (
+	"errors"
+	"fmt"
+	"image"
+	"io/fs"
+	"maps"
+	"slices"
+	"strings"
+
+	"againrom/pkg/mod"
+	"againrom/pkg/render/terrain"
+	"againrom/pkg/render/text"
+	"againrom/pkg/town"
+)
+
+// SetModTowns applies the mods' layers over the install's town catalog: the
+// merged catalog passes the catalog decoder's rules, the campaign's opening
+// check and, for a stated map point, the world map's bounds, after each mod.
+// Every refusal names the mod, the file and the line. The campaign and the
+// session's town take the merged catalog; a catalog of chapter towns needs
+// the campaign's scenario, which a catalog of bank towns does not read. The
+// returned lines name every field a later mod sets over an earlier one. It
+// runs once, after SetMods and before any game is opened.
+func (f *FrontEnd) SetModTowns(d mod.TownData) (overrides []string, err error) {
+	if d.Empty() {
+		return nil, nil
+	}
+	if f == nil || f.Archives == nil || f.Archives.Containers == nil {
+		return nil, errors.New("the front end has no archives to carry the mods' towns")
+	}
+	profile := f.Archives.Base.Profile
+	base := townBookOf(profile)
+	c, scenario := f.Campaign.Value(), f.Campaign.Err()
+	if scenario != nil && (base == nil || townCatalogTakesLayer(base.catalog)) {
+		return nil, d.First().Errorf("the install's campaign is unavailable for its towns: %v", scenario)
+	}
+	// A stated point stands inside the picture of every mode of the map.
+	bounds := func() (b image.Rectangle, ok bool) {
+		for _, m := range loadWorldMapAssets(f.Archives, c.worldMap).modes {
+			switch {
+			case m.background == nil:
+			case !ok:
+				b, ok = m.background.Bounds(), true
+			default:
+				b = b.Intersect(m.background.Bounds())
+			}
+		}
+		return b, ok
+	}
+	// A panel draws the install's own byte alphabet, not UTF-8, and only
+	// with the characters its font has a glyph for.
+	encode := func(name string) (string, error) {
+		shown, err := encodeSaveLabel(name, f.textSelector())
+		if err != nil {
+			return "", err
+		}
+		if font := f.Font.Value(); font != nil {
+			for i, r := range []rune(name) {
+				if g := font.GlyphFor(shown[i]); r != ' ' && (g == nil || !slices.ContainsFunc(g.Pixels, func(p text.Pixel) bool { return p.Painted })) {
+					return "", fmt.Errorf("the install's font has no glyph for %q (%U)", r, r)
+				}
+			}
+		}
+		return shown, nil
+	}
+	in := modTownInstall{
+		Entry: func(key string) bool {
+			_, err := f.Archives.Containers.ReadFile(key)
+			return !errors.Is(err, fs.ErrNotExist)
+		},
+		Track: func(name string) bool { return GameMusic(profile).Known(name) },
+	}
+	if f.SoundBank != nil && f.SoundBank.src != nil {
+		in.Sound = f.SoundBank.holdsNamed
+	}
+	in.Text = in.Entry
+	if f.NPCFaces != nil {
+		in.NPC = func(npc int) bool { _, ok := f.NPCFaces[int32(npc)]; return ok }
+	}
+	if f.Table != nil {
+		in.Joins, in.Globals = f.Table.Mods.Companions, &f.Table.Mods.Globals
+		table := f.Table
+		in.Character = func(key string) (string, bool) {
+			c, ok := catalogCharacter(table, key)
+			return guestMemberID(c), ok
+		}
+	}
+	if desc := WorldMapDescriptionFor(profile); desc != nil && desc.Records == "catalog" {
+		in.Mission = func(n int) bool { _, ok := desc.point(placeMission, n); return ok }
+	}
+	in.Talk = func(key string) bool {
+		body, err := readSecondTownTalk(&f.InstallResources, key)
+		return err == nil && body != nil
+	}
+	book, list, err := layerTownBook(base, d, c, bounds, encode, in)
+	if err != nil {
+		return nil, err
+	}
+	c.Towns = book
+	f.Campaign = resolved(c, scenario)
+	f.Town = NewTown(c)
+	f.bindAudience()
+	for _, o := range list {
+		overrides = append(overrides, o.String())
+	}
+	return overrides, nil
+}
+
+// layerTownBook is base, the install's book, with the mods' town layers
+// applied through the one layer step and judged after each mod. bounds
+// answers the world map's picture bounds for a stated point; encode turns a
+// record's UTF-8 name into the install's alphabet, refusing a character
+// the alphabet lacks, and in answers what the install holds for the art,
+// music and sounds a mod's description names.
+func layerTownBook(base *townBook, d mod.TownData, c Campaign, bounds func() (image.Rectangle, bool), encode func(string) (string, error), in modTownInstall) (*townBook, []mod.Override, error) {
+	first := d.First()
+	if base == nil {
+		return nil, nil, first.Errorf("this base has no town catalog to layer")
+	}
+	if !townCatalogTakesLayer(base.catalog) {
+		if len(d.Records) > 0 {
+			return nil, nil, first.Errorf("town layers apply to the first game's catalog; catalog %s takes [[%s]] offer rows only", base.catalog.Catalog, base.catalog.OfferTable)
+		}
+		book := *base
+		overrides, err := layerOffers(&book, d, c, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		return &book, overrides, nil
+	}
+	data := maps.Clone(townDescriptionData)
+	files := map[string]*mod.TownDescriptionFile{}
+	described := map[string]mod.Source{}
+	firstOf := map[string]mod.Source{}
+	patches := make([]mod.Patch[int, town.Entry], 0, len(d.Records))
+	for _, r := range d.Records {
+		// A first-game town is a chapter town; the catalog's other hook
+		// set and offer source would add a town that never shows.
+		for _, field := range r.Fields {
+			at := mod.Source{Mod: r.Mod, File: r.File, Line: field.Line}
+			switch {
+			case field.Name == "hooks" && r.Entry.Hooks != townHooksChapters:
+				return nil, nil, at.Errorf("town %d takes hooks %q; a first-game town takes hooks = %q", r.Entry.ID, r.Entry.Hooks, townHooksChapters)
+			case field.Name == "offers" && r.Entry.Offers != townOffersChapterKeys:
+				return nil, nil, at.Errorf("town %d takes offers %q; a first-game town takes offers = %q", r.Entry.ID, r.Entry.Offers, townOffersChapterKeys)
+			case field.Name == "name":
+				shown, err := encode(r.Entry.Name)
+				if err != nil {
+					return nil, nil, at.Errorf("the name %q cannot be drawn by this install: %v", r.Entry.Name, err)
+				}
+				r.Entry.Name = shown
+			}
+		}
+		if r.Description != nil {
+			data[r.Entry.Description] = r.Description.Data
+			files[r.Entry.Description] = r.Description
+		}
+		if slices.ContainsFunc(r.Fields, func(f mod.PatchField) bool { return f.Name == "description" }) {
+			if _, ok := described[r.Entry.Description]; !ok {
+				described[r.Entry.Description] = mod.Source{Mod: r.Mod, File: r.File, Line: r.LineOf("description")}
+			}
+		}
+		if _, ok := firstOf[r.Mod]; !ok {
+			firstOf[r.Mod] = r.Source
+		}
+		patches = append(patches, mod.Patch[int, town.Entry]{Source: r.Source, Key: r.Entry.ID, Fields: r.Fields, Off: r.Off, Apply: r.Apply})
+	}
+	decoded := maps.Clone(base.descriptions)
+	hooks := shippedTownHooks()
+	catalogOf := func(entries []town.Entry) *town.Catalog {
+		cat := *base.catalog
+		cat.Towns = slices.Clone(entries)
+		return &cat
+	}
+	check := func(modID string, l *mod.Layered[int, town.Entry]) error {
+		if src, off := l.Off[chapterTown]; off {
+			return src.Errorf("town %d is the campaign's starting town; it cannot be switched off", chapterTown)
+		}
+		blame := func(err error) error {
+			src := firstOf[modID]
+			var ce *townCheckError
+			var ee *town.EntryError
+			if errors.As(err, &ce) {
+				if i := slices.IndexFunc(ce.towns, func(id int) bool { return l.Named[id].Mod == modID }); i >= 0 {
+					src = l.Named[ce.towns[i]]
+				}
+			} else if errors.As(err, &ee) {
+				if named, ok := l.Named[ee.Town]; ok && named.Mod == modID {
+					src = named
+				}
+			}
+			return src.Errorf("%v", err)
+		}
+		cat := catalogOf(l.Records)
+		if err := cat.Check(townCatalogVocabulary); err != nil {
+			return blame(err)
+		}
+		if err := checkTownCatalog(cat, data, decoded, hooks); err != nil {
+			return blame(err)
+		}
+		probe := c
+		probe.Towns = &townBook{catalog: cat, descriptions: decoded}
+		if err := probe.checkTowns(); err != nil {
+			return blame(err)
+		}
+		for _, e := range cat.Towns {
+			p, r, stated := e.MapPoint.Stated()
+			if !stated {
+				continue
+			}
+			b, ok := bounds()
+			switch {
+			case !ok:
+				return blame(town.EntryErrorf(e.ID, "town %d states a map point, but the world map has no picture to bound it", e.ID))
+			case !p.In(b) || !r.In(b):
+				return blame(town.EntryErrorf(e.ID, "town %d's map point %v or rect %v leaves the world map %v", e.ID, p, r, b))
+			}
+		}
+		return nil
+	}
+	l, err := mod.Merge("town", base.catalog.Towns, func(e town.Entry) int { return e.ID }, patches, d.Order, check)
+	if err != nil {
+		return nil, nil, err
+	}
+	book := &townBook{catalog: catalogOf(l.Records), descriptions: map[string]*town.Description{}}
+	for _, e := range book.catalog.Towns {
+		desc := decoded[e.Description]
+		book.descriptions[e.Description] = desc
+		file := files[e.Description]
+		if file == nil || book.art[desc] != nil {
+			continue
+		}
+		if err := in.check(desc); err != nil {
+			return nil, nil, described[e.Description].Errorf("description %s: %v", file.Path, err)
+		}
+		art, err := readModTownArt(desc, file)
+		if err != nil {
+			return nil, nil, described[e.Description].Errorf("description %s: %v", file.Path, err)
+		}
+		if book.art == nil {
+			book.art = map[*town.Description]map[string][]byte{}
+		}
+		book.art[desc] = art
+	}
+	overrides := l.Overrides
+	if len(d.Offers) > 0 {
+		rows, err := layerOffers(book, d, c, in)
+		if err != nil {
+			return nil, nil, err
+		}
+		overrides = append(overrides, rows...)
+	}
+	return book, overrides, nil
+}
+
+// townCatalogTakesLayer reports whether a mod's towns layer applies over c:
+// only a catalog of chapter towns, the first game's, takes one.
+func townCatalogTakesLayer(c *town.Catalog) bool {
+	return !slices.ContainsFunc(c.Towns, func(e town.Entry) bool { return e.Offers != townOffersChapterKeys })
+}
+
+// baseTownLayer is layer 0 of the town catalog as the towns file a mod
+// carries: the install's catalog, every town with every key. A first-game
+// town with no name of its own is drawn with the install's home title, so
+// its name is that title as UTF-8 that encodes back to the same bytes; a
+// title that does not is left out with a note. The second game's catalog
+// takes no layer: its towns are comments.
+func (f *FrontEnd) baseTownLayer(baseID string) (baseDumpLayer, error) {
+	book := townBookOf(f.Base().Profile)
+	if book == nil {
+		return baseDumpLayer{}, fmt.Errorf("%s has no town catalog", baseID)
+	}
+	layer := baseDumpLayer{file: mod.TownsFile, read: townCatalogTakesLayer(book.catalog)}
+	head := []string{fmt.Sprintf("Layer 0 of the town catalog of %s: every town with every key, at its value.", baseID)}
+	if layer.read {
+		head = append(head, "Keep the [[town]] tables you change and, in each, id and the keys you change.")
+	}
+	entries := slices.Clone(book.catalog.Towns)
+	if !layer.read {
+		layer.note = mod.TownsFile + ": the second game reads no towns layer; its towns stand below as comments, for reading"
+		head = append(head, layer.note+".")
+	} else if name, ok := decodeSaveLabel(f.Words.WorldHomeTitle, f.textSelector()); ok && strings.TrimSpace(name) != "" {
+		for i := range entries {
+			if entries[i].Name == "" {
+				entries[i].Name = name
+			}
+		}
+	} else {
+		layer.note = fmt.Sprintf("%s: the install's town title % x does not read back from UTF-8; name is left out", mod.TownsFile, f.Words.WorldHomeTitle)
+		head = append(head, layer.note+".")
+	}
+	var rows []town.OfferRow
+	if c := f.Campaign.Value(); layer.read && f.Campaign.Err() == nil {
+		rows = scenarioTavern(c, book.chapterTowns())
+		head = append(head, "Each [[tavern]] table is a tavern row of the scenario; keep town, chapter and npc of a row you change.",
+			"Each [[shop]] and [[school]] table is a mission the building hands out; keep town, chapter and mission.")
+	}
+	if !layer.read {
+		tables, err := mod.WriteTowns(nil, entries)
+		if err != nil {
+			return baseDumpLayer{}, err
+		}
+		head = append(append(head, ""), strings.Split(strings.TrimSuffix(string(tables), "\n"), "\n")...)
+		entries = nil
+	}
+	data, err := mod.WriteTowns(head, entries, rows...)
+	if err != nil {
+		return baseDumpLayer{}, err
+	}
+	layer.data = data
+	return layer, nil
+}
+
+// shippedTownHooks is the hook set every shipped catalog names each of its
+// descriptions under, so a layer cannot name a shipped description under
+// another set.
+func shippedTownHooks() map[string]string {
+	hooks := map[string]string{}
+	for _, b := range townBooks {
+		for _, e := range b.catalog.Towns {
+			hooks[e.Description] = e.Hooks
+		}
+	}
+	return hooks
+}
+
+// readModTownArt reads every file a mod's description names by a "mod:"
+// key, by that key. A missing file, or a bound entry naming one, is an
+// error.
+func readModTownArt(d *town.Description, file *mod.TownDescriptionFile) (map[string][]byte, error) {
+	files, err := mod.TownArtFiles(d)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string][]byte{}
+	for _, f := range files {
+		b, _, err := mod.TownArt.ReadIn(file.Dir, f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("art %q: %v", f.Key, err)
+		}
+		out[f.Key] = b
+	}
+	return out, nil
+}
+
+// modTownArtSource reads a mod's town description's art: a "mod:" key from
+// the files the mod carries, every other key from the install.
+type modTownArtSource struct {
+	install terrain.EntrySource
+	files   map[string][]byte
+}
+
+func (s modTownArtSource) ReadFile(key string) ([]byte, error) {
+	if strings.HasPrefix(key, mod.ModArtPrefix) {
+		if b, ok := s.files[key]; ok {
+			return b, nil
+		}
+		return nil, fmt.Errorf("%s: the mod carries no such file", key)
+	}
+	if s.install == nil {
+		return nil, fmt.Errorf("%s: no archive", key)
+	}
+	return s.install.ReadFile(key)
+}
+
+// modTownInstall answers whether the install holds what a mod's description
+// names. A nil function skips its check: the install has no such archive, or
+// the caller is a test over a bare filesystem.
+type modTownInstall struct {
+	// Entry reports whether the install holds an art address.
+	Entry func(key string) bool
+	// Track reports whether the install's music names a track.
+	Track func(name string) bool
+	// Sound reports whether the install's sounds hold a named sample.
+	Sound func(key string) bool
+	// Text reports whether the install or a loaded mod holds a text file.
+	Text func(path string) bool
+	// NPC reports whether the install's NPC table holds a record.
+	NPC func(npc int) bool
+	// Mission reports whether the world map holds a mission record.
+	Mission func(n int) bool
+	// Talk reports whether the install's or a loaded mod's town text holds
+	// a talk section.
+	Talk func(key string) bool
+	// Joins are the companion joins the companions kind, which applies
+	// before the towns kind, recorded.
+	Joins mod.CompanionData
+	// Globals are the globals the globals kind, which applies before the
+	// towns kind, declared; nil does not judge a row's global.
+	Globals *mod.GlobalData
+	// Character is the registry key of a character key of the catalog;
+	// nil reads an install character's key (npc<N>).
+	Character func(key string) (string, bool)
+}
+
+// check refuses a description that names an art entry, a music track or a
+// sound the install does not hold, naming the field and the value. A "mod:"
+// key names a file of the mod and is read separately.
+func (in modTownInstall) check(d *town.Description) error {
+	if in.Entry != nil {
+		for _, e := range d.ArtEntries() {
+			for _, key := range e.Keys() {
+				if !strings.HasPrefix(key, mod.ModArtPrefix) && !in.Entry(key) {
+					return fmt.Errorf("art %q: key %q is not an entry of the install; use %q for a file of the mod", e.Name, key, mod.ModArtPrefix+"path")
+				}
+			}
+		}
+	}
+	if in.Track != nil {
+		tracks := func(where string, m town.MusicSpec) error {
+			for _, name := range append([]string{m.Track}, m.Tracks...) {
+				if name != "" && !in.Track(name) {
+					return fmt.Errorf("%s: track %q is not a track of the install's music", where, name)
+				}
+			}
+			return nil
+		}
+		if err := tracks("music", d.Music); err != nil {
+			return err
+		}
+		for _, r := range d.Rooms {
+			if r.Music != nil {
+				if err := tracks("room "+r.Name+" music", *r.Music); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if in.Sound != nil {
+		sounds := func(where string, s town.SoundSpec) error {
+			for _, slot := range s.Slots {
+				if slot.Key != "" && !in.Sound(slot.Key) {
+					return fmt.Errorf("%s: slot %q key %q is not a sound of the install", where, slot.Name, slot.Key)
+				}
+			}
+			for _, t := range s.Triggers {
+				if t.Key != "" && !in.Sound(t.Key) {
+					return fmt.Errorf("%s: trigger %q key %q is not a sound of the install", where, t.On, t.Key)
+				}
+			}
+			return nil
+		}
+		if err := sounds("sounds", d.Sounds); err != nil {
+			return err
+		}
+		for _, r := range d.Rooms {
+			if r.Scene != nil {
+				if err := sounds("room "+r.Name+" sounds", r.Scene.Sounds); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}

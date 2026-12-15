@@ -1,0 +1,633 @@
+package game
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"againrom/pkg/base"
+	"againrom/pkg/mod"
+	"againrom/pkg/namefold"
+	"againrom/pkg/ui"
+)
+
+const editorPackageRecord = ".editor-files.json"
+
+// missionPackageFiles is the files of a package of mission m, whose map
+// path is its place: the manifest, the mission table, the map, the pages
+// beside it in lang's folder (or the page tree, keyed below the pages
+// folder), the labels when there are any, and the files m carries.
+func missionPackageFiles(title, description string, m mod.Mission, game base.Game, lang string, labels []byte, trees ...map[string][]byte) map[string][]byte {
+	place := mod.MissionPlace{Map: m.Map}
+	m.Texts = ""
+	p := editorPackageSpec{ID: m.Mod, Title: title, Manifest: defaultPackageManifest(game)}
+	p.Manifest.Description = description
+	manifest, _ := p.manifestBytes(nil)
+	files := map[string][]byte{mod.ManifestName: manifest, mod.MissionsFile: testPlayMissions(m), m.Map: bytes.Clone(m.MapBytes)}
+	for name, b := range m.DialogueFiles {
+		files[place.Dialogs()+"/"+name+".toml"] = bytes.Clone(b)
+	}
+	for name, b := range m.TextFiles {
+		files[place.Pages(lang)+"/"+name] = bytes.Clone(b)
+	}
+	if len(trees) != 0 {
+		for name := range files {
+			if strings.HasPrefix(name, place.Pages("")+"/") {
+				delete(files, name)
+			}
+		}
+		for name, b := range trees[0] {
+			files[place.Pages("")+"/"+name] = bytes.Clone(b)
+		}
+	}
+	if len(labels) > 0 {
+		files[place.Labels()] = bytes.Clone(labels)
+	}
+	for name, b := range m.Carried {
+		files[name] = bytes.Clone(b)
+	}
+	return files
+}
+
+// checkMissionRoute refuses the route of mission m, a guest or a replacing
+// one, that the open install does not bear out. Save mod package and test play
+// both stop on it before they write a file.
+func (x *MapInspector) checkMissionRoute(m mod.Mission) error {
+	c, err := x.loadCampaign()
+	if err != nil {
+		return err
+	}
+	switch m.Kind {
+	case mod.MissionReplace:
+		f := &FrontEnd{InstallResources: InstallResources{Campaign: resolved(c, nil), Archives: x.archives}}
+		address, _ := MissionMap(m.Number)
+		return f.checkReplacing(m, address)
+	case mod.MissionGuest:
+		return checkGuest(c, x.archives.Containers, mod.MissionData{Missions: []mod.Mission{m}}, m)
+	}
+	return fmt.Errorf(x.word("editor.mod.err.route"), m.Kind)
+}
+
+func (s *mapInspectionEdits) openOrCreateWorkspace(dir string) (*ui.InspectionDocument, error) {
+	if dir == "" {
+		return nil, errors.New(s.inspector.word("editor.mod.err.nonew"))
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	// A chosen mod.toml names the mod folder that holds it.
+	if fi, err := os.Lstat(abs); err == nil && fi.Mode().IsRegular() && namefold.HostEqual(filepath.Base(abs), mod.ManifestName) {
+		abs = filepath.Dir(abs)
+	}
+	if _, err := os.Lstat(abs); err == nil {
+		if s.Dirty() {
+			return nil, &ui.WorkspaceLeave{Folder: abs}
+		}
+		return s.openWorkspace(abs)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := s.inspector.ensureProposedParent(abs); err != nil {
+		return nil, err
+	}
+	if _, err := s.saveWorkspacePackage(abs); err != nil {
+		return nil, err
+	}
+	return s.project(s.model)
+}
+
+func (s *mapInspectionEdits) openWorkspace(dir string) (*ui.InspectionDocument, error) {
+	x := s.inspector
+	old := x.mod
+	if err := x.SetMod(dir); err != nil {
+		return nil, err
+	}
+	s.modDir = x.mod.dir
+	// Opening a packed .res loads it read-only and asks to unpack it into
+	// <its folder>/<id>.
+	if x.mod.packed {
+		var d *ui.InspectionDocument
+		var err error
+		if s.model != nil {
+			if d, err = x.inspect(bytes.Clone(s.saved), s.source); err == nil {
+				if next, ok := d.Edits.(*mapInspectionEdits); ok {
+					next.textsInside, next.savedInside = s.textsInside, s.savedInside
+				}
+			}
+		}
+		if err != nil {
+			x.setEditorMod(old)
+			s.modDir = x.modFolder()
+			return nil, err
+		}
+		if s.model == nil {
+			s.workspace, s.draftFlow = nil, nil
+			s.undoWorkspace, s.redoWorkspace, s.workspaceHistory = nil, nil, false
+		}
+		target := filepath.Join(filepath.Dir(x.mod.dir), x.mod.id)
+		return d, &ui.WorkspaceConfirmation{
+			Action:  "unpack",
+			Message: fmt.Sprintf(x.word("editor.mod.askunpack"), target),
+			Confirm: x.word("editor.mod.unpack"),
+		}
+	}
+	// The mission list is one view of the opened mod: its first enabled
+	// mission's map opens. A mod with none opens over the map in the editor
+	// as last saved.
+	var d *ui.InspectionDocument
+	var err error
+	if entry, ok := x.mod.firstEnabled(); ok {
+		x.mod.selected = entry.RowID()
+		d, err = x.Open(filepath.Join(dir, filepath.FromSlash(entry.Map)))
+	} else if s.model != nil {
+		// The saved bytes hold no texts record; the switch stays as it is.
+		if d, err = x.inspect(bytes.Clone(s.saved), s.source); err == nil {
+			if next, ok := d.Edits.(*mapInspectionEdits); ok {
+				next.textsInside, next.savedInside = s.textsInside, s.savedInside
+			}
+		}
+	}
+	if err != nil {
+		x.setEditorMod(old)
+		s.modDir = x.modFolder()
+	} else if s.model == nil {
+		s.workspace, s.draftFlow = nil, nil
+		s.undoWorkspace, s.redoWorkspace, s.workspaceHistory = nil, nil, false
+	}
+	return d, err
+}
+
+// closeMod closes the open mod and returns W to the start screen.
+func (s *mapInspectionEdits) closeMod(force bool) (*ui.InspectionDocument, error) {
+	x := s.inspector
+	if x.mod == nil {
+		return nil, nil
+	}
+	if !force && s.Dirty() {
+		return nil, &ui.WorkspaceConfirmation{Action: "closemod", Message: x.word("editor.mod.askclose"), Confirm: x.word("editor.mod.closediscard")}
+	}
+	x.setEditorMod(nil)
+	s.modDir = ""
+	s.workspace, s.draftFlow, s.saveNote = nil, nil, ""
+	s.undoWorkspace, s.redoWorkspace, s.workspaceHistory = nil, nil, false
+	if s.model != nil {
+		return s.project(s.model)
+	}
+	return nil, nil
+}
+
+// createNewMod creates a new mod folder <mods folder>/<id> with mod.toml
+// through the mod folder writer (saveWorkspacePackage), needing no open map.
+func (s *mapInspectionEdits) createNewMod() (*ui.InspectionDocument, error) {
+	if err := s.prepareWorkspace(); err != nil {
+		return nil, err
+	}
+	x := s.inspector
+	id := strings.TrimSpace(s.workspace.Package.ID)
+	title := strings.TrimSpace(s.workspace.Package.Title)
+	if err := x.checkModID(id); err != nil {
+		return nil, err
+	}
+	if title == "" {
+		return nil, errors.New(x.word("editor.mod.err.notitle"))
+	}
+	dir := x.proposedModFolder(id)
+	if dir == "" {
+		return nil, errors.New(x.word("editor.mod.err.nooutput"))
+	}
+	if err := x.ensureProposedParent(dir); err != nil {
+		return nil, err
+	}
+	s.workspace.Package.ID, s.workspace.Package.Title = id, title
+	s.workspace.Package.Manifest.ID, s.workspace.Package.Manifest.Title = id, title
+	if _, err := s.saveWorkspacePackage(dir, packageSaveOptions{manifestOnly: true}); err != nil {
+		return nil, err
+	}
+	s.saveNote = x.word("editor.mod.created") + " " + dir
+	// An open map goes in as a draft no row names; the Missions page then
+	// offers its make buttons, and the author picks the kind and the number.
+	if s.model != nil {
+		if _, err := s.changeWorkspace(func(w *editorWorkspaceState) error { return s.editModControl(w, "addmap", "") }); err != nil {
+			return nil, err
+		}
+		if _, err := s.SaveIntoMod(); err != nil {
+			return nil, err
+		}
+		s.saveNote = x.word("editor.mod.created") + " " + dir
+		return s.project(s.model)
+	}
+	return nil, nil
+}
+
+// unpackMod unpacks the open packed .res mod into <its folder>/<id> through
+// the mod folder writer (saveWorkspacePackage) and opens that folder writable.
+// If the target folder exists, it asks before anything is replaced. The .res
+// stays untouched.
+func (s *mapInspectionEdits) unpackMod(action, value string) (*ui.InspectionDocument, error) {
+	x := s.inspector
+	if x.mod == nil || !x.mod.packed {
+		return nil, nil
+	}
+	target := filepath.Join(filepath.Dir(x.mod.dir), x.mod.id)
+	if action == "unpack" && value != "confirmed" {
+		return nil, &ui.WorkspaceConfirmation{
+			Action:  "unpack",
+			Message: fmt.Sprintf(x.word("editor.mod.askunpack"), target),
+			Confirm: x.word("editor.mod.unpack"),
+		}
+	}
+	replace := action == "unpack-replace" && value == "confirmed"
+	if _, err := os.Lstat(target); err == nil && !replace {
+		return nil, &ui.WorkspaceConfirmation{
+			Action:  "unpack-replace",
+			Message: fmt.Sprintf(x.word("editor.mod.askunpackreplace"), target),
+			Confirm: x.word("editor.mod.replacefolder"),
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	tree, err := mod.OpenTree(x.mod.dir)
+	if err != nil {
+		return nil, err
+	}
+	files := map[string][]byte{}
+	err = tree.WalkVisible(func(rel string, d fs.DirEntry) error {
+		if d.IsDir() {
+			return nil
+		}
+		data, err := tree.ReadFile(rel)
+		if err != nil {
+			return err
+		}
+		files[rel] = data
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	folder, _, err := x.admitModFolder(modFolderTarget{Dir: target, ID: x.mod.id, Replace: replace})
+	if err != nil {
+		return nil, err
+	}
+	plan := missionPackagePlan{Check: x.admitMissionPackage, Word: x.word, ReplaceAll: replace}
+	if err := x.writeEditorProject(folder, x.mod.id, nil, files, plan, replace); err != nil {
+		return nil, err
+	}
+	d, err := s.openWorkspace(target)
+	if err != nil {
+		return nil, err
+	}
+	note := x.word("editor.mod.unpacked") + " " + target
+	s.saveNote = note
+	if d != nil {
+		if next, ok := d.Edits.(*mapInspectionEdits); ok {
+			next.saveNote = note
+		}
+	}
+	return d, nil
+}
+
+// firstEnabled is the mod's first mission that is not switched off.
+func (m *editorMod) firstEnabled() (mod.Mission, bool) {
+	for _, candidate := range m.missions.Missions {
+		if !candidate.Off && candidate.Map != "" {
+			return candidate, true
+		}
+	}
+	return mod.Mission{}, false
+}
+
+// activateWorkspaceMission makes these edits hold the map of the project's
+// mission index, or with loose the map at that path no row names: the map
+// left is flushed into the project's drafts, the target is read from its
+// draft or the mod folder, and W's fields take the target's row, or none.
+func (s *mapInspectionEdits) activateWorkspaceMission(index int, flush bool, unnamed ...string) (*ui.InspectionDocument, error) {
+	x := s.inspector
+	loose := strings.Join(unnamed, "")
+	if s.workspace.Project == nil || loose == "" && (index < 1 || index > len(s.workspace.Project.Missions)) {
+		return nil, errors.New(x.word("editor.mod.err.outside"))
+	}
+	w := cloneWorkspace(s.workspace)
+	if flush && s.model != nil {
+		s.syncModDocument(w, w.Pages, w.Labels, !bytes.Equal(s.saved, s.model.Bytes()) || s.TextsInside() != s.savedInside)
+	}
+	entry := mod.Mission{Map: loose}
+	if loose == "" {
+		entry = w.Project.Missions[index-1]
+	} else {
+		index = 0
+	}
+	if entry.Off {
+		return nil, errors.New(x.word("editor.mod.err.disabledopen"))
+	}
+	source := entry.Map
+	if entry.Map == "" {
+		if address, ok := MissionMap(entry.Number); ok {
+			source = strings.TrimPrefix(address, scenarioPrefix)
+		}
+		source = ui.MapSourceKey(ui.SourceScenario, source)
+	} else if x.mod != nil {
+		source = filepath.Join(x.mod.dir, filepath.FromSlash(entry.Map))
+	}
+	previous := ""
+	if x.mod != nil {
+		previous = x.mod.selected
+		x.mod.selected = entry.RowID()
+	}
+	var candidate *ui.InspectionDocument
+	var err error
+	if b, ok := w.Project.Files[entry.Map]; ok {
+		candidate, err = x.inspect(b, source)
+	} else {
+		candidate, err = x.Open(source)
+	}
+	if err != nil {
+		if x.mod != nil {
+			x.mod.selected = previous
+		}
+		return nil, err
+	}
+	next, ok := candidate.Edits.(*mapInspectionEdits)
+	if !ok {
+		if x.mod != nil {
+			x.mod.selected = previous
+		}
+		return nil, fmt.Errorf("mapedit: %s does not open for editing", source)
+	}
+	w.Project.Selected, w.Project.Loose = index-1, loose
+	w.Package = modPackageSpec(entry, s.workspace.Package)
+	w.takePages(next.workspace)
+	w.Labels = next.workspace.Labels
+	s.openDialogues(w, source)
+	if b, drafted := w.Project.Files[mod.MapLabelFile(entry.Map)]; drafted {
+		if labels, err := decodeMapLabels(mod.MapLabelFile(entry.Map), b); err == nil && len(b) > 0 {
+			w.Labels = labels
+		} else {
+			w.Labels = nil
+		}
+	}
+	for _, folder := range []string{strings.ReplaceAll(entry.Texts, "{lang}", x.pageLanguage()), filepath.ToSlash(filepath.Join(mapTextFolder(entry.Map), x.pageLanguage()))} {
+		for name, b := range w.Project.Files {
+			if folder != "" && filepath.ToSlash(filepath.Dir(name)) == folder {
+				w.Pages[filepath.Base(name)] = bytes.Clone(b)
+			}
+		}
+	}
+	s.restoreSection(w)
+	s.model, s.source, s.workspace, s.textsInside, s.savedInside = next.model, source, w, next.textsInside, next.savedInside
+	s.saved = next.saved
+	s.eventBase, s.eventFrom, s.eventNote = next.eventBase, next.eventFrom, next.eventNote
+	s.workspaceImage = workspaceBytes(w)
+	s.refreshModSelection()
+	candidate.Edits = s
+	return candidate, nil
+}
+
+type packageSaveOptions struct {
+	manifestOnly bool
+}
+
+// modFolderTarget is what every route to a mod folder fills before it writes:
+// the folder, the id the folder is named for, whether an existing folder is to
+// be replaced, whether the folder's earlier files are owned by an earlier
+// write (the save and New mod claim them, an unpack does not) and the folders
+// the write must keep clear of.
+type modFolderTarget struct {
+	Dir       string
+	ID        string
+	Replace   bool
+	Owned     bool
+	Protected []packageGuard
+}
+
+// admitModFolder is the one set of checks before a mod folder is written, in
+// one order: the install, the id, the folder name, the parent folder, the
+// write fence, an existing folder, and the files an earlier write owns.
+// It answers the folder to write and those files.
+func (x *MapInspector) admitModFolder(t modFolderTarget) (string, []string, error) {
+	if x.archives == nil || x.archives.Containers == nil {
+		return "", nil, errors.New(x.word("editor.mod.err.noinstall"))
+	}
+	if err := x.checkModID(t.ID); err != nil {
+		return "", nil, err
+	}
+	abs, err := filepath.Abs(t.Dir)
+	if err != nil {
+		return "", nil, err
+	}
+	if !namefold.HostEqual(filepath.Base(abs), t.ID) {
+		if err := checkMissionPackageOverlap(abs, editorPackageRecord, t.Protected); err != nil {
+			return "", nil, err
+		}
+		return "", nil, fmt.Errorf(x.word("editor.mod.err.foldername"), t.ID)
+	}
+	parent, err := editorPhysicalDirectory(filepath.Dir(abs))
+	if err != nil {
+		return "", nil, err
+	}
+	folder := filepath.Join(parent, filepath.Base(abs))
+	grants := x.modWriteGrants()
+	guard, _ := admittedOnce(func(path string) error {
+		return fenceEditorWrite(x.archives.Root, path, "Save mod package", grants...)
+	})
+	if err := guard(parent); err != nil {
+		return "", nil, err
+	}
+	protected := t.Protected
+	same := x.mod != nil && sameSaveName(x.mod.dir, folder)
+	if same {
+		protected = nil
+	} else if _, err := os.Lstat(folder); err == nil && !t.Replace {
+		return "", nil, fmt.Errorf(x.word("editor.mod.err.exists"), folder)
+	}
+	var old []string
+	if t.Owned && (x.mod == nil || x.mod.owned || !same) {
+		old, err = missionPackageOwnership(folder, editorPackageRecord, protected)
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	return folder, old, nil
+}
+
+func (s *mapInspectionEdits) saveWorkspacePackage(dir string, extra ...packageSaveOptions) (string, error) {
+	var opts packageSaveOptions
+	if len(extra) > 0 {
+		opts = extra[0]
+	}
+	x := s.inspector
+	if err := s.prepareWorkspace(); err != nil {
+		return "", err
+	}
+	for _, page := range workspaceScopes {
+		if page.rows == nil {
+			continue
+		}
+		if err := s.modRowsGate(*page.rows); err != nil {
+			return "", err
+		}
+	}
+	var b []byte
+	var err error
+	loose := ""
+	if d := s.workspace.Project; d != nil && d.Selected < 0 {
+		loose = d.Loose
+	}
+	if !opts.manifestOnly && s.model != nil && (s.workspace.Project == nil || s.workspace.Project.Selected >= 0 || loose != "") {
+		if err := s.gate(false); err != nil {
+			return "", err
+		}
+		b, err = s.mapBytes(mapSave)
+		if err != nil {
+			return "", err
+		}
+	}
+	// A save with a map writes the guest mission test play makes of it; a
+	// mod with no map open writes its pages alone.
+	if len(b) > 0 {
+		if err := s.TestPlayRefusal(); err != nil {
+			return "", err
+		}
+	}
+	p := s.workspace.Package
+	folder, old, err := x.admitModFolder(modFolderTarget{Dir: dir, ID: p.ID, Owned: true, Protected: s.packageProtected()})
+	if err != nil {
+		return "", err
+	}
+	var m mod.Mission
+	var missions []mod.Mission
+	files := map[string][]byte{}
+	var layout mod.LayoutChange
+	var held map[string][]byte
+	var whole *editorWorkspaceState
+	switch {
+	case opts.manifestOnly || s.workspace.Project == nil && s.model == nil:
+		files[mod.ManifestName], err = p.manifestBytes(nil)
+		if err != nil {
+			return "", err
+		}
+	case s.workspace.Project != nil:
+		// The other open maps' drafts stay out of this save and in the project.
+		drafts, was := s.heldDrafts()
+		held, whole = drafts, was
+		defer func() {
+			if whole != nil {
+				s.workspace = whole
+			}
+		}()
+		files, missions, m, layout, err = s.retainedPackageFiles(b)
+		if err != nil {
+			return "", err
+		}
+	default:
+		m = p.mission(b, s.workspace.ownPages(), s.place())
+		m.DialogueFiles = s.workspace.dialogueFiles()
+		missions = []mod.Mission{m}
+		files = missionPackageFiles(p.Title, p.Manifest.Description, m, x.installGame(), x.pageLanguage(), s.labelsForSave())
+		files[mod.ManifestName], err = p.manifestBytes(nil)
+		if err != nil {
+			return "", err
+		}
+		if rel, text, edited := s.editedSection(s.workspace); edited {
+			files[rel] = text
+		}
+	}
+	if len(missions) > 0 {
+		if err := x.checkMissionSet(missions, projectView(nil, files)); err != nil {
+			return "", err
+		}
+	}
+	address, _ := MissionMap(m.Number)
+	if m.Map != "" {
+		if rows := x.checkModMap(m, address, s.workspace); hasError(rows) {
+			return "", s.loaderRefusal(rows)
+		}
+	}
+	pagesRoot := mod.MissionPlace{Map: m.Map}.Pages("") + "/"
+	if !opts.manifestOnly && s.workspace.Project == nil && m.Map != "" {
+		pages, err := s.exportPageTree(folder, old)
+		if err != nil {
+			return "", err
+		}
+		for name := range files {
+			if strings.HasPrefix(name, pagesRoot) {
+				delete(files, name)
+			}
+		}
+		for name, b := range pages {
+			files[pagesRoot+name] = b
+		}
+	}
+	if m.Map != "" {
+		for name, b := range files {
+			if !strings.HasPrefix(name, pagesRoot) || slices.Contains(old, name) {
+				continue
+			}
+			original, err := os.ReadFile(filepath.Join(folder, filepath.FromSlash(name)))
+			if err == nil && bytes.Equal(original, b) {
+				delete(files, name)
+			}
+		}
+	}
+	if err := testPlayTargets(folder, old, files); err != nil && !(x.mod != nil && sameSaveName(x.mod.dir, folder)) {
+		return "", err
+	}
+	plan := missionPackagePlan{Check: x.admitMissionPackage, Expected: missions, Word: x.word, Owned: true}
+	if s.workspace.Project != nil {
+		plan.Source = s.retainedSource(folder)
+	}
+	from := folder
+	if x.mod != nil {
+		from = x.mod.dir
+	}
+	if err := x.writeEditorProject(folder, p.ID, old, files, plan, plan.Source == folder || len(old) > 0); err != nil {
+		return "", err
+	}
+	if err := x.SetMod(folder); err != nil {
+		return "", err
+	}
+	s.joinMod()
+	whole = nil
+	x.mod.selected = m.RowID()
+	if s.workspace.Project, err = x.mod.document(); err != nil {
+		return "", err
+	}
+	// The files imported under assets and files stay in the project, so an
+	// undo past this save takes them out of the folder at the next one.
+	for name, b := range files {
+		if _, ok := s.workspace.Project.Files[name]; !ok && b != nil && importedModFile(name) {
+			s.workspace.Project.Files[name] = b
+		}
+	}
+	s.workspace.Package.ID, s.workspace.Package.Title = x.mod.id, x.mod.title
+	s.workspace.Package.Manifest, _ = mod.ParseManifest(x.mod.manifest)
+	s.workspace.Project.Selected, s.workspace.Project.Loose = -1, loose
+	for i, entry := range x.mod.missions.Missions {
+		if m.Map != "" && entry.RowID() == m.RowID() {
+			s.workspace.Project.Selected = i
+			s.workspace.Package = modPackageSpec(entry, s.workspace.Package)
+			break
+		}
+	}
+	// The tab holds the file the save wrote: its row's map, or the map no
+	// row names at its own path in the folder.
+	if m.Map != "" {
+		s.source = filepath.Join(folder, filepath.FromSlash(m.Map))
+	} else if loose != "" {
+		s.source = filepath.Join(folder, filepath.FromSlash(loose))
+	}
+	s.rebaseHistory(layout, from, folder)
+	s.workspaceImage = workspaceBytes(s.workspace)
+	if !opts.manifestOnly && s.model != nil {
+		s.saved, s.savedInside = s.model.Bytes(), s.TextsInside()
+	}
+	s.savedWorkspace = s.workspaceImage
+	s.returnDrafts(held, layout, from, folder)
+	return s.source, nil
+}

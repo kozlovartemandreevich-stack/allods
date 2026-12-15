@@ -1,0 +1,388 @@
+package ui
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"slices"
+
+	"againrom/pkg/render/backdrop"
+	"againrom/pkg/render/text"
+	"againrom/pkg/render/textsmooth"
+	"github.com/hajimehoshi/ebiten/v2"
+)
+
+// DialogueBackdrop selects packed lookup and clipping.
+type DialogueBackdrop struct {
+	Layout       backdrop.Layout
+	Mode         backdrop.Mode
+	Clip         image.Rectangle
+	Clipped      bool
+	FrameClip    image.Rectangle
+	FrameClipped bool
+}
+
+type dialogueBackdropState struct {
+	policy            DialogueBackdrop
+	policySet         bool
+	appliedViewer     *Viewer
+	shows             uint64
+	lookup            *backdrop.Lookup
+	texture           *ebiten.Image
+	scratch           *ebiten.Image
+	shadowLookup      *backdrop.Lookup
+	shadowTexture     *ebiten.Image
+	shadowMask        *image.RGBA
+	shadowMaskTexture *ebiten.Image
+}
+
+func (s *dialogueBackdropState) shadowTable() *backdrop.Lookup {
+	if s.shadowLookup == nil || s.shadowLookup.Layout != s.policy.Layout || s.shadowLookup.Mode != s.policy.Mode {
+		s.shadowLookup = s.policy.shadowTable()
+		dropLayerImage(&s.shadowTexture)
+	}
+	return s.shadowLookup
+}
+
+func remapCapturedMask(calls []text.DrawCall, r image.Rectangle, l *backdrop.Lookup, mask *image.RGBA, at image.Point, counts bool, logs ...*pixelLog) {
+	for i := range calls {
+		c := &calls[i]
+		if c.Glyph == nil || c.Glyph.Width <= 0 {
+			continue
+		}
+		original := *c
+		c.RasterColors = make([]color.RGBA, len(c.Glyph.Pixels))
+		c.Under = slices.Clone(c.Under)
+		for n, p := range c.Glyph.Pixels {
+			ink := original.NativeColor(p.Level, n)
+			point := image.Pt(c.X+n%c.Glyph.Width, c.Y+n/c.Glyph.Width)
+			visible := p.Painted && (c.Clip.Empty() || point.In(c.Clip))
+			if visible {
+				if n < len(c.Under) {
+					c.Under[n] = text.Tinted(original.Tint, c.Under[n])
+				}
+				if len(logs) > 0 && logs[0] != nil {
+					base := original
+					base.Tint = color.RGBA{}
+					untinted := base.NativeColor(p.Level, n)
+					if tint, verdict := logs[0].tint(point.X, point.Y, untinted); verdict == textsmooth.Matches {
+						ink = text.Tinted(tint, untinted)
+						if n < len(c.Under) {
+							c.Under[n] = text.Tinted(tint, original.Under[n])
+						}
+					} else if tint, verdict := logs[0].tint(point.X, point.Y, ink); verdict == textsmooth.Matches {
+						ink = text.Tinted(tint, ink)
+						if n < len(c.Under) {
+							c.Under[n] = text.Tinted(tint, c.Under[n])
+						}
+					}
+				}
+			}
+			if visible && point.In(r) && dialogueMaskAt(mask, at, point.X, point.Y) {
+				count := uint8(1)
+				if counts {
+					count = mask.RGBAAt(mask.Rect.Min.X+point.X-at.X, mask.Rect.Min.Y+point.Y-at.Y).A
+				}
+				for pass := uint8(0); pass < count; pass++ {
+					ink = l.Color(ink)
+					if n < len(c.Under) {
+						c.Under[n] = l.Color(c.Under[n])
+					}
+				}
+			}
+			c.RasterColors[n] = ink
+		}
+		c.Tint, c.SourceOver, c.Flat = color.RGBA{}, false, true
+	}
+}
+
+const dialogueShadowShader = `//kage:unit pixels
+package main
+var GreenBits float
+var MaskAt vec2
+func Fragment(dst vec4, src vec2, colour vec4) vec4 {
+	c := imageSrc0At(src)
+	count := floor(imageSrc2At(src-MaskAt).a*255.0+0.5)
+	for i := 0; i < 255; i++ {
+		if float(i) >= count { break }
+		b := floor(c.rgb*255.0+0.5)
+		g := floor(b.y/4.0)
+		rshift := 2048.0
+		if GreenBits == 5.0 { g = floor(b.y/8.0); rshift = 1024.0 }
+		p := floor(b.x/8.0)*rshift+g*32.0+floor(b.z/8.0)
+		at := vec2(mod(p,256.0),floor(p/256.0))+imageSrc0Origin()+vec2(0.5)
+		c = vec4(imageSrc1At(at).rgb,c.a)
+	}
+	return c
+}`
+
+var dialogueShadowProgram *ebiten.Shader
+
+var submitDialogueShadow = func(dst *ebiten.Image, vertices []ebiten.Vertex, shader *ebiten.Shader, op *ebiten.DrawTrianglesShaderOptions) {
+	dst.DrawTrianglesShader(vertices, []uint16{0, 1, 2, 1, 2, 3}, shader, op)
+}
+
+// applyFrameShadows plans the dialogue window's frame shadow over body at at
+// and runs the plan on the CPU.
+func (s *dialogueBackdropState) applyFrameShadows(dst *image.RGBA, art *DialogFrame, body image.Rectangle, at image.Point, calls []text.DrawCall) {
+	if dst == nil {
+		return
+	}
+	planFrameShadows(art.dialogueFrame(body, s.policy), at, 1, dst.Bounds(), shadowRemap, s.shadowTable).paint(dst, calls)
+}
+
+// drawFrameShadows plans the dialogue window's frame shadow over body at at,
+// scaled by scale, and runs the plan on the GPU.
+func (s *dialogueBackdropState) drawFrameShadows(dst *ebiten.Image, log *pixelLog, art *DialogFrame, body image.Rectangle, at image.Point, scale float64, calls []text.DrawCall) {
+	if dst == nil {
+		return
+	}
+	s.drawShadowPlan(dst, log, planFrameShadows(art.dialogueFrame(body, s.policy), at, scale, dst.Bounds(), shadowRemap, s.shadowTable), calls)
+}
+
+// drawShadowPlan runs a frame shadow plan on the GPU: the shader applies the
+// plan's table once per tile its mask counts. The shader has the remap blend
+// only, so a toned plan is refused.
+func (s *dialogueBackdropState) drawShadowPlan(dst *ebiten.Image, log *pixelLog, p frameShadowPlan, calls []text.DrawCall) {
+	mask := p.mask
+	if mask == nil {
+		s.shadowMask = nil
+		return
+	}
+	if p.toned {
+		panic("frame shadow: the GPU executor runs the remap blend only")
+	}
+	l := p.table
+	if dialogueShadowProgram == nil {
+		var err error
+		dialogueShadowProgram, err = ebiten.NewShader([]byte(dialogueShadowShader))
+		if err != nil {
+			panic(err)
+		}
+	}
+	if s.shadowTexture == nil {
+		uploadLayerImage(&s.shadowTexture, l.Texture())
+	}
+	if s.shadowMaskTexture == nil || s.shadowMaskTexture.Bounds().Size() != mask.Rect.Size() ||
+		s.shadowMask == nil || !bytes.Equal(s.shadowMask.Pix, mask.Pix) {
+		uploadLayerImage(&s.shadowMaskTexture, mask)
+	}
+	s.shadowMask = mask
+	b := dst.Bounds()
+	ensureLayerImage(&s.scratch, b.Size())
+	var copyOp ebiten.DrawImageOptions
+	copyOp.Blend = ebiten.BlendCopy
+	s.scratch.DrawImage(dst, &copyOp)
+	bits := float32(6)
+	if s.policy.Layout == backdrop.RGB555 {
+		bits = 5
+	}
+	op := ebiten.DrawTrianglesShaderOptions{Blend: ebiten.BlendCopy, Images: [4]*ebiten.Image{s.scratch, s.shadowTexture, s.shadowMaskTexture}, Uniforms: map[string]any{"GreenBits": bits, "MaskAt": []float32{float32(mask.Rect.Min.X), float32(mask.Rect.Min.Y)}}}
+	vertices := []ebiten.Vertex{{DstX: 0, DstY: 0, SrcX: 0, SrcY: 0}, {DstX: float32(b.Dx()), DstY: 0, SrcX: float32(b.Dx()), SrcY: 0}, {DstX: 0, DstY: float32(b.Dy()), SrcX: 0, SrcY: float32(b.Dy())}, {DstX: float32(b.Dx()), DstY: float32(b.Dy()), SrcX: float32(b.Dx()), SrcY: float32(b.Dy())}}
+	submitDialogueShadow(dst.SubImage(mask.Rect).(*ebiten.Image), vertices, dialogueShadowProgram, &op)
+	remapCapturedMask(calls, mask.Rect, l, mask, mask.Rect.Min, true, log)
+	log.remapMask(mask.Rect, l, mask, mask.Rect.Min)
+}
+
+func (s *dialogueBackdropState) table() *backdrop.Lookup {
+	if s.lookup == nil || s.lookup.Layout != s.policy.Layout || s.lookup.Mode != s.policy.Mode {
+		var err error
+		s.lookup, err = backdrop.New(s.policy.Layout, s.policy.Mode)
+		if err != nil {
+			panic(err)
+		}
+		dropLayerImage(&s.texture)
+	}
+	return s.lookup
+}
+
+func (s *dialogueBackdropState) rect(bounds image.Rectangle) image.Rectangle {
+	if s.policy.Clipped {
+		return bounds.Intersect(s.policy.Clip)
+	}
+	return bounds
+}
+
+// dialogueBackdropPlan is one backdrop remap: the rectangle it covers, the
+// table and the number of passes. dialogueBackdropState.plan builds it; apply
+// runs it on the CPU, drawWithCalls on the GPU and remapCaptured on captured
+// text.
+type dialogueBackdropPlan struct {
+	rect  image.Rectangle
+	table *backdrop.Lookup
+	shows uint64
+}
+
+// plan is the remap of shows passes over a destination of bounds.
+func (s *dialogueBackdropState) plan(bounds image.Rectangle, shows uint64) dialogueBackdropPlan {
+	return dialogueBackdropPlan{rect: s.rect(bounds), table: s.table(), shows: shows}
+}
+
+func (s *dialogueBackdropState) apply(pic *image.RGBA, shows uint64) {
+	if shows == 0 || pic == nil {
+		return
+	}
+	p := s.plan(pic.Bounds(), shows)
+	p.table.Apply(pic, pic.Bounds(), p.rect, p.shows)
+}
+
+func (a *App) SetDialogueBackdrop(p DialogueBackdrop) error {
+	if _, err := backdrop.New(p.Layout, p.Mode); err != nil {
+		return err
+	}
+	a.dialogueBackdrop.policy = p
+	a.dialogueBackdrop.policySet = true
+	if a.flow != nil {
+		if town, ok := a.flow.town.(interface {
+			TownDialogueVisual(DialogueButtonState, DialogueBackdrop)
+		}); ok {
+			state := DialogueButtonState{}
+			if current, ok := a.flow.town.(interface{ TownDialogueButtonState() DialogueButtonState }); ok {
+				state = current.TownDialogueButtonState()
+			}
+			town.TownDialogueVisual(state, p)
+		}
+	}
+	if a.flow.viewer != nil {
+		a.dialogueBackdrop.appliedViewer = a.flow.viewer
+		return a.flow.viewer.SetDialogueBackdrop(p)
+	}
+	return nil
+}
+
+func (v *Viewer) SetDialogueBackdrop(p DialogueBackdrop) error {
+	if _, err := backdrop.New(p.Layout, p.Mode); err != nil {
+		return err
+	}
+	v.dialogueBackdrop.policy = p
+	v.noticeBackdropCustom = false
+	return nil
+}
+
+func townDialogueShows(t TownScreen) uint64 {
+	if _, onMap := townWorldMapScreen(t); onMap {
+		return 0
+	}
+	if state, ok := t.(interface{ TownDialogueShows() uint64 }); ok {
+		return state.TownDialogueShows()
+	}
+	return 1
+}
+
+// DialogueBackdropPlan reports the GPU policy.
+func (v *Viewer) DialogueBackdropPlan() (DialogueBackdrop, uint64, image.Rectangle) {
+	if v.menuBackdropUp() || !v.noticeOpen || v.noticeKind != NoticeDialogue || v.font == nil || v.noticeBackdropCustom {
+		return v.dialogueBackdrop.policy, 0, image.Rectangle{}
+	}
+	b := image.Rect(0, 0, v.frameW, v.frameH)
+	return v.dialogueBackdrop.policy, v.dialogueBackdrop.shows, v.dialogueBackdrop.rect(b)
+}
+
+func (a *App) DialogueBackdropPixel(x, y int) (color.RGBA, bool) {
+	if a.flow.mapShowing() && a.flow.viewer != nil {
+		return a.flow.viewer.DialogueBackdropPixel(x, y)
+	}
+	return a.presentLog.value(len(a.presentLog.ops), x, y)
+}
+
+func (v *Viewer) DialogueBackdropPixel(x, y int) (color.RGBA, bool) {
+	return v.canvasLog.value(len(v.canvasLog.ops), x, y)
+}
+
+func remapCaptured(calls []text.DrawCall, r image.Rectangle, l *backdrop.Lookup, shows uint64) {
+	for i := range calls {
+		c := &calls[i]
+		if c.Glyph == nil || c.Glyph.Width <= 0 {
+			continue
+		}
+		original := *c
+		c.RasterColors = make([]color.RGBA, len(c.Glyph.Pixels))
+		c.Under = slices.Clone(c.Under)
+		for n, p := range c.Glyph.Pixels {
+			ink := original.NativeColor(p.Level, n)
+			at := image.Pt(c.X+n%c.Glyph.Width, c.Y+n/c.Glyph.Width)
+			if at.In(r) {
+				for pass := uint64(0); pass < shows; pass++ {
+					next := l.Color(ink)
+					if next == ink {
+						break
+					}
+					ink = next
+				}
+				if n < len(c.Under) {
+					for pass := uint64(0); pass < shows; pass++ {
+						next := l.Color(c.Under[n])
+						if next == c.Under[n] {
+							break
+						}
+						c.Under[n] = next
+					}
+				}
+			}
+			c.RasterColors[n] = ink
+		}
+		c.Tint, c.SourceOver, c.Flat = color.RGBA{}, false, true
+	}
+}
+
+const dialogueBackdropShader = `//kage:unit pixels
+package main
+var GreenBits float
+func Fragment(dst vec4, src vec2, colour vec4) vec4 {
+	c := imageSrc0At(src)
+	b := floor(c.rgb*255.0+0.5)
+	g := floor(b.y/4.0)
+	rshift := 2048.0
+	if GreenBits == 5.0 { g = floor(b.y/8.0); rshift = 1024.0 }
+	p := floor(b.x/8.0)*rshift+g*32.0+floor(b.z/8.0)
+	at := vec2(mod(p,256.0),floor(p/256.0))+imageSrc0Origin()+vec2(0.5)
+	return vec4(imageSrc1At(at).rgb,c.a)
+}`
+
+var dialogueBackdropProgram *ebiten.Shader
+
+var submitDialogueBackdrop = func(dst *ebiten.Image, vertices []ebiten.Vertex, shader *ebiten.Shader, op *ebiten.DrawTrianglesShaderOptions) {
+	dst.DrawTrianglesShader(vertices, []uint16{0, 1, 2, 1, 2, 3}, shader, op)
+}
+
+func (s *dialogueBackdropState) draw(dst *ebiten.Image, log *pixelLog, shows uint64) {
+	s.drawWithCalls(dst, log, shows, text.Captured())
+}
+
+func (s *dialogueBackdropState) drawWithCalls(dst *ebiten.Image, log *pixelLog, shows uint64, calls []text.DrawCall) {
+	if shows == 0 || dst == nil {
+		return
+	}
+	p := s.plan(dst.Bounds(), shows)
+	l, r := p.table, p.rect
+	if r.Empty() {
+		return
+	}
+	if dialogueBackdropProgram == nil {
+		var err error
+		dialogueBackdropProgram, err = ebiten.NewShader([]byte(dialogueBackdropShader))
+		if err != nil {
+			panic(err)
+		}
+	}
+	if s.texture == nil {
+		uploadLayerImage(&s.texture, l.Texture())
+	}
+	b := dst.Bounds()
+	ensureLayerImage(&s.scratch, b.Size())
+	bits := float32(6)
+	if s.policy.Layout == backdrop.RGB555 {
+		bits = 5
+	}
+	// Every packed channel reaches a fixed point within 32 applications.
+	for pass := uint64(0); pass < min(p.shows, 32); pass++ {
+		var copyOp ebiten.DrawImageOptions
+		copyOp.Blend = ebiten.BlendCopy
+		s.scratch.DrawImage(dst, &copyOp)
+		op := ebiten.DrawTrianglesShaderOptions{Blend: ebiten.BlendCopy, Images: [4]*ebiten.Image{s.scratch, s.texture}, Uniforms: map[string]any{"GreenBits": bits}}
+		vertices := []ebiten.Vertex{{DstX: 0, DstY: 0, SrcX: 0, SrcY: 0}, {DstX: float32(b.Dx()), DstY: 0, SrcX: float32(b.Dx()), SrcY: 0}, {DstX: 0, DstY: float32(b.Dy()), SrcX: 0, SrcY: float32(b.Dy())}, {DstX: float32(b.Dx()), DstY: float32(b.Dy()), SrcX: float32(b.Dx()), SrcY: float32(b.Dy())}}
+		submitDialogueBackdrop(dst.SubImage(r).(*ebiten.Image), vertices, dialogueBackdropProgram, &op)
+	}
+	log.remap(r, l, p.shows)
+	remapCaptured(calls, r, l, p.shows)
+}

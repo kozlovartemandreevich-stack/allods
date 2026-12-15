@@ -1,0 +1,197 @@
+package game
+
+import (
+	"slices"
+	"testing"
+
+	"againrom/pkg/formats/alm"
+	"againrom/pkg/sim"
+)
+
+// victimKindMission is mission 10 with three creatures of Player 2 placed by
+// the server ids 9201, 9202 and 9201, each of 1 hit point and value 100.
+func victimKindMission() secondMissionContent {
+	row := func(server int32) []int32 {
+		p := make([]int32, 62)
+		for i := range p {
+			p[i] = -1
+		}
+		p[4], p[29], p[30], p[37], p[55] = 1, 71, 1, 100, server
+		return p
+	}
+	c := secondMissionContent{side: 128, players: 2, creatures: map[int]dbEntry{}}
+	for i, server := range []int32{9201, 9202, 9201} {
+		c.creatures[2+i] = dbEntry{name: "Kind" + string(rune('A'+i)), params: row(server)}
+		c.units = append(c.units, alm.Unit{X: uint32(70+4*i)<<8 | 0x80, Y: 70<<8 | 0x80, ClassID: 9, ClassSubID: 1,
+			ServerID: uint32(server), Owner: 2, UnitID: uint16(11 + i), GroupID: 6})
+	}
+	return c
+}
+
+// victimKindKill places the creature of map unit id beside the hero and
+// has the hero strike it until it falls.
+func victimKindKill(t *testing.T, f *FrontEnd, hero sim.EntityID, id uint16) {
+	t.Helper()
+	w := f.live.world
+	var victim sim.Entity
+	found := false
+	for _, e := range w.Entities() {
+		if e.MapUnitID == id {
+			victim, found = e, true
+		}
+	}
+	if !found {
+		t.Fatalf("no map unit %d", id)
+	}
+	victimKindKillActor(t, f, hero, victim.ID)
+}
+
+// victimKindKillActor places the victim beside the hero and has the hero
+// strike it until it is dead: the kill counts at the death, not at zero health
+// (AI-866 moves the draws, so the first blow may only down it).
+func victimKindKillActor(t *testing.T, f *FrontEnd, hero, victim sim.EntityID) {
+	t.Helper()
+	w := f.live.world
+	h, _ := w.Entity(hero)
+	if err := w.HeadlessPlace(victim, h.X+1, h.Y); err != nil {
+		t.Fatalf("actor %d cannot stand beside the hero: %v", victim, err)
+	}
+	f.live.strike(uint32(hero), uint32(victim))
+	for range 3000 {
+		f.live.tick()
+		if v, _ := w.Entity(victim); v.Dead() {
+			return
+		}
+	}
+	t.Fatalf("the hero did not kill actor %d", victim)
+}
+
+// attackedBodies lists the fallen bodies, still targetable, that an actor's
+// attack order names.
+func attackedBodies(w *sim.World) []sim.EntityID {
+	var ids []sim.EntityID
+	for _, e := range w.Entities() {
+		if !e.HasAttackTarget || e.AttackTargetKind != sim.AttackTargetUnit {
+			continue
+		}
+		if v, ok := w.Entity(e.AttackTarget); ok && v.Dead() && v.OrdinaryTargetable() {
+			ids = append(ids, e.AttackTarget)
+		}
+	}
+	return ids
+}
+
+func targetedNow(w *sim.World) []sim.EntityID {
+	var ids []sim.EntityID
+	for _, e := range w.Entities() {
+		if e.HasAttackTarget {
+			ids = append(ids, e.ID, e.AttackTarget)
+		}
+	}
+	return ids
+}
+
+// bodyDecayedUnderAttack reports whether a body an attack order named before
+// the tick is no longer targetable after it.
+func bodyDecayedUnderAttack(w *sim.World, before []sim.EntityID) bool {
+	for _, id := range before {
+		if v, ok := w.Entity(id); ok && !v.OrdinaryTargetable() {
+			return true
+		}
+	}
+	return false
+}
+
+// A SAVE on the tick a corpse decays under an attack order succeeds, and the
+// game loaded from it continues as the running game does.
+func TestSaveOnTheTickATargetedCorpseDecays(t *testing.T) {
+	f, app, screen, dir := secondBagFrontOf(t, nil, victimKindMission())
+	secondBagEnter(t, f, app, screen)
+	hero := f.live.mission.ids[0]
+	victimKindKill(t, f, hero, 11)
+	victimKindKill(t, f, hero, 12)
+	victimKindKill(t, f, hero, 13)
+	if err := app.HeadlessKey("escape"); err != nil {
+		t.Fatal(err)
+	}
+	type follower struct {
+		cold  *FrontEnd
+		steps int
+	}
+	var seen []string
+	var following []follower
+	for range 600 {
+		before := attackedBodies(f.live.world)
+		f.live.tick()
+		kept := following[:0]
+		for _, c := range following {
+			c.cold.live.tick()
+			if c.steps++; c.steps == 40 {
+				assertCurrentWorldEqual(t, f.live.world, c.cold.live.world, "cold LOAD")
+				continue
+			}
+			kept = append(kept, c)
+		}
+		following = kept
+		if !bodyDecayedUnderAttack(f.live.world, before) {
+			continue
+		}
+		if err := app.HeadlessGameMenuAction("save"); err != nil {
+			t.Fatal(err)
+		}
+		entries, err := secondSaveFiles(dir, seen...)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("mission SAVE on the tick body %v decayed: %+v %v: %s", before, entries, err, app.HeadlessMessage())
+		}
+		seen = append(seen, entries[0].Name)
+		cold, _ := secondMissionLoadOf(t, victimKindMission(), dir, entries[0].Name)
+		if cold.live == nil {
+			t.Fatal("the cold LOAD opened no mission")
+		}
+		following = append(following, follower{cold: cold})
+	}
+	if len(seen) < 2 {
+		t.Fatalf("%d bodies stopped being targetable under an attack order, want at least 2", len(seen))
+	}
+}
+
+// A new game's mission counts its placed creatures under their kind words,
+// the low word of each Units row's server id (R2-ENGINE-1157,
+// R2-ENGINE-525); the hero's list and every
+// actor's kind word cross a mission SAVE and a cold LOAD with the complete
+// World.
+func TestSecondGameVictimListCrossesSaveAndColdLoad(t *testing.T) {
+	f, app, screen, dir := secondBagFrontOf(t, nil, victimKindMission())
+	secondBagEnter(t, f, app, screen)
+	hero := f.live.mission.ids[0]
+	victimKindKill(t, f, hero, 11)
+	victimKindKill(t, f, hero, 12)
+	victimKindKill(t, f, hero, 13)
+	for range 60 {
+		f.live.tick()
+	}
+	h, _ := f.live.world.Entity(hero)
+	list := h.Values().VictimKinds
+	if want := []sim.VictimKindCount{{Kind: 9201, Count: 1}, {Kind: 9202}}; !slices.Equal(list, want) {
+		t.Fatalf("the hero's list is %+v, want %+v", list, want)
+	}
+	if err := app.HeadlessKey("escape"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.HeadlessGameMenuAction("save"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := secondSaveFiles(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("mission SAVE: %+v %v: %s", entries, err, app.HeadlessMessage())
+	}
+	cold, _ := secondMissionLoadOf(t, victimKindMission(), dir, entries[0].Name)
+	if cold.live == nil {
+		t.Fatal("the cold LOAD opened no mission")
+	}
+	loaded, _ := cold.live.world.Entity(hero)
+	if got := loaded.Values().VictimKinds; !slices.Equal(got, list) {
+		t.Fatalf("the loaded hero's list is %+v, want %+v", got, list)
+	}
+	assertCurrentWorldEqual(t, f.live.world, cold.live.world, "cold LOAD")
+}

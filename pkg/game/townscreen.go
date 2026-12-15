@@ -1,0 +1,774 @@
+package game
+
+import (
+	"fmt"
+	"image"
+	"strings"
+
+	"againrom/pkg/audio"
+	"againrom/pkg/data"
+	"againrom/pkg/mapload"
+	"againrom/pkg/render/text"
+	"againrom/pkg/town"
+	"againrom/pkg/ui"
+)
+
+// missionDoor opens mission n over the party the campaign holds. Opening a
+// mission spans the whole game (install, audio, profile, campaign), so the
+// screen holds one function and names none of that. The production door is
+// (*FrontEnd).MissionOpener.
+type missionDoor func(n int) ui.MapOpener
+
+// townRoom is which part of the town is open. It lives HERE and not in
+// pkg/ui: the screen tier holds one Screen value for the whole town and
+// draws whatever rows it is handed, so it cannot tell the tavern from the
+// gates and cannot grow a rule about either.
+type townRoom int
+
+const (
+	// roomSquare is the town itself — the four doors.
+	roomSquare townRoom = iota
+	roomGates
+	roomShop
+	roomSchool
+	roomTavern
+	// roomTalk is one tavern conversation, which is a room rather than a
+	// mode because leaving it is the same press that leaves any other and
+	// the flow's own Escape arm should not have to know the difference.
+	roomTalk
+)
+
+// The four doors of the square, in the order they are listed. THE ORDER IS
+// OURS and the naming of the fourth is the owner's: a mission is started by
+// walking out of the GATES, and the world map is what stands behind them in
+// a later story (owner). What stands there today is the list of missions the
+// three buildings have handed out.
+//
+// The three buildings come first because they are the producers and the
+// gates are the consumer: there is one list between them, and reading the
+// square top to bottom is reading that mechanism in the order it runs.
+var townDoors = [...]struct {
+	room townRoom
+	name string
+}{
+	{roomTavern, "TAVERN"},
+	{roomShop, "SHOP"},
+	{roomSchool, "SCHOOL"},
+	{roomGates, "GATES"},
+}
+
+type townScreen struct {
+	adapter    townCampaignAdapter
+	defaults   *town.Description
+	composed   *townSceneState
+	mapRoute   *worldMapPage
+	mapArt     func() *worldMapAssets
+	worldMapOf *secondCampaign
+	worldMapAt *secondMapOpening
+	start      func() error
+	tags       eventTags
+	tip        roomTip
+
+	// shopController is the shop page; its session and install are the
+	// screen's campaign state and install too.
+	shopController
+	sound       townAudio
+	draws       townDraws
+	art         townArt
+	townProcess *town.Process
+	pc          *PersistenceContext
+	openMission missionDoor
+	// switches are the launch's runtime switches; visit is the Shop page
+	// shown over a mission, nil while none shows.
+	switches *runtimeSwitches
+	visit    *missionShopVisit
+
+	room      townRoom
+	roomAudio *ui.AudioScope
+	audioRoom string
+
+	// npc and offer identify the town conversation. dialogueBuilding selects
+	// the shipped text family and the room to return to.
+	dialogueBuilding TownBuilding
+
+	// npc and offer are the tavern row being spoken to: the NPC's own id
+	// for the words, and the offer it carries. They are read only while room
+	// is roomTalk.
+	npc   int
+	offer TownOffer
+
+	townTalkSeat
+
+	// innQueue is the missions the tavern's conversations have queued and
+	// leaving the tavern commits, in the order they were heard. It is the
+	// visit's own state: a load or a new game drops it.
+	innQueue []int
+
+	// mercenaryTalk is the selected mercenary type whose own shipped
+	// text/inn/mercenary payload is open. The seat's talkDiagnostic is
+	// non-empty only when that external payload is missing or malformed; no
+	// shipped candidate is expected to take that diagnostic path.
+	mercenaryTalk int
+	speech        townSpeech
+
+	// tavernSelection, schoolCell and townStats are the shared shell's
+	// presentation state. The tavern stores a producer-stable key rather than
+	// a cell index, because an accepted offer or a hired/returned squad can
+	// change the finite producer list underneath it.
+	tavernSelection tavernCandidateKey
+	// tavernSlotRequests counts the tavern's own numbered sound slots the
+	// room has requested. The slot's file is not identified, so a request
+	// is recorded and no sample plays.
+	tavernSlotRequests map[int]int
+	schoolCell         int
+	schoolHover        int
+	// schoolSpent marks the teacher speech latches already used since the room
+	// was entered; a zero value is a set latch (TOWN-502).
+	schoolSpent [schoolLatchCount]bool
+	// square is the square's composer view, built on first use, squareLoop
+	// its entry loop's voice and squareAction the action a click's hooks left.
+	square       *town.Scene
+	squareLoop   audio.Voice
+	squareAction ui.TownAction
+	// pages are the room pages the composer builds, by room name.
+	pages     map[string]*town.Scene
+	townStats bool
+
+	// schoolSounds holds the school's own chrgen skill instances
+	// (VIDEO-SFX-059); presentation only.
+	schoolSounds ui.SFXVoices
+
+	// The selected mercenary's generated inspection is immutable during one
+	// visit. Cache it so the live client does not decode the same figure and
+	// item layers every render frame; every selection/entry/reset boundary
+	// below clears or replaces the cache by type.
+	tavernDetailType   int
+	tavernDetail       ui.TownCharacterView
+	tavernDetailMask   *ui.SlotMask
+	tavernDetailInfo   [12][]string
+	tavernDetailPixels *image.RGBA
+	tavernDetailText   []text.DrawCall
+
+	// worldMap is the gates' current presentation state. It is rebuilt from
+	// Town.Available on each entry; install art remains cached on FrontEnd.
+	worldMap *worldMapState
+
+	// worldPosition is the party's own current-position field on the campaign
+	// map (`TOWN-120`/`TOWN-121`, High): it changes only when travel
+	// completes, and it survives leaving and re-entering the gates within the
+	// same loaded game, so the next journey starts from where the last one
+	// ended rather than from the town's own point every time. worldPositionSet
+	// distinguishes "never travelled this game" (falls back to the first
+	// MapObject's own point) from a position genuinely at that point
+	// (`DIV-137`, authored: not evidenced by any claim read for this story).
+	worldPosition    image.Point
+	worldPositionSet bool
+
+	// worldFlag1Frame is the task Flag1's frame counter. It advances on every
+	// world-map paint whether the flag is drawn or not, and wraps modulo the
+	// sheet; only the view's construction zeroes it, not an entry (`TOWN-529`),
+	// which here is a new game.
+	worldFlag1Frame int
+
+	// worldSelectedOnce is which missions have been registered or selected
+	// at least once this loaded game (`DIV-128`/`DIV-138`; `TOWN-123`/
+	// `TOWN-040`, High): the persisted marker cache's own selection gate. A
+	// native Snapshot copies this set in worldSelectedOrder and installs it
+	// after the full per-game reset on restore; new game and original import
+	// leave it nil.
+	worldSelectedOnce map[int]bool
+	// worldSelectedOrder lists those missions in the order they entered the
+	// set: a new marker is appended at the end of the record (SAV-1333).
+	worldSelectedOrder []int
+
+	resolver speakerResolver
+}
+
+// resetWorldPosition drops the party's own remembered map position
+// (`DIV-137`): every arrival in town, whether from finishing a mission or
+// loading a save made in town, re-derives it from the first MapObject's own
+// point on the next gates entry (`FrontEnd.arriveInTown`).
+func (t *townScreen) resetWorldPosition() {
+	if t == nil {
+		return
+	}
+	t.worldPosition, t.worldPositionSet = image.Point{}, false
+}
+
+// resetWorldMarkers drops the session's own selected-mission marker cache
+// (`DIV-128`/`DIV-138`): a genuinely different loaded game must not inherit
+// which missions the PREVIOUS one had selected on the map.
+func (t *townScreen) resetWorldMarkers() {
+	if t == nil {
+		return
+	}
+	t.worldSelectedOnce, t.worldSelectedOrder = nil, nil
+}
+
+// resetForNewGame drops room/session state while retaining process services.
+func (t *townScreen) resetForNewGame() {
+	if t == nil {
+		return
+	}
+	t.dropMissionShop()
+	t.destroyRoomAudio()
+	t.atSquare()
+	t.dialogueBuilding, t.mercenaryTalk, t.talkDiagnostic = TownTavern, 0, ""
+	t.dialogue = townDialogueState{}
+	if c := t.talkPage(); c != nil {
+		*c = talkCursor{}
+	}
+	t.talkWindow.Reset()
+	t.innQueue = nil
+	t.shopChosen, t.shopShelf = shopNoShelf, ShelfArmour
+	t.speechTableRelease, t.detachedHolder = false, false
+	t.shelfBase, t.packBase, t.tableBase = 0, 0, 0
+	t.shopMember, t.tavernSelection, t.schoolCell = 0, tavernCandidateKey{}, schoolNoSelection
+	t.tavernSlotRequests = nil
+	t.schoolSpent = [schoolLatchCount]bool{}
+	t.schoolHover = -1
+	t.schoolSounds.Stop()
+	t.schoolPage().Reset()
+	t.roomView("tavern").scene().Reset()
+	t.shopPage().Reset()
+	t.townStats, t.shopBook, t.shopBookPage = false, false, 0
+	t.clearTavernDetail()
+	t.shopFigures, t.shopFigureMasks = nil, nil
+	t.shopSuppressSlot, t.shopSuppressMember = 0, 0
+	t.shopSuppressFigure, t.shopSuppressMask = nil, nil
+	t.resetWorldMarkers()
+	t.resetWorldPosition()
+	t.stopMapSounds()
+	t.worldMap, t.worldFlag1Frame = nil, 0
+	t.worldMapOf, t.worldMapAt = nil, nil
+	t.resetRoomTip()
+	if t.composed != nil {
+		t.composed.seat, t.composed.seatFrames, t.composed.patrons = -1, nil, nil
+		t.composed.seatTicks, t.composed.seatPhase = 0, 0
+		t.composed.hero, t.composed.innShown = nil, false
+		t.composed.pointer = image.Pt(-1, -1)
+	}
+}
+
+// TownNPCTextPath is the inn dialogue leaf for one NPC and live mission.
+func TownNPCTextPath(npc, mission int) (string, bool) {
+	a := innNPCTextSource.at(npc, mission)
+	return a.path, a.ok
+}
+
+// tavernTalkTextPath is the text a tavern row of NPC record npc speaks: its
+// mission's leaf, or the chapter's when the row offers no mission.
+func tavernTalkTextPath(npc, mission, chapter int) (string, bool) {
+	if mission <= 0 {
+		mission = chapter
+	}
+	return TownNPCTextPath(npc, mission)
+}
+
+// TownMercenaryTextPath maps the complete shipped candidate population to
+// its own authored inn dialogue leaf. Types 11 and 15 are intentionally not
+// candidates in either preserved population; npc35 is the gate line
+// (townGateTextPath), a different inn text producer, and does not enter this
+// mapping. TAVERN-BUTTON-020.
+func TownMercenaryTextPath(typ int) (string, bool) {
+	switch typ {
+	case 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 14:
+		a := innMercenarySource.at(typ)
+		return a.path, a.ok
+	default:
+		return "", false
+	}
+}
+
+func TownBuildingTextPath(building TownBuilding, mission int) (string, bool) {
+	row, ok := townBuildingTalkSource[building]
+	if !ok {
+		return "", false
+	}
+	a := row.at(mission)
+	return a.path, a.ok
+}
+
+func (t *townScreen) townPayload() []byte {
+	path, ok := t.townTextPath()
+	if !ok || t.in.Archives == nil || t.in.Archives.Containers == nil {
+		return nil
+	}
+	return installText(t.in.Archives.Containers, townDialogueSource.named(path), TextCode{}).bytes()
+}
+
+func (t *townScreen) townTextPath() (string, bool) {
+	if t.mercenaryTalk != 0 {
+		return TownMercenaryTextPath(t.mercenaryTalk)
+	}
+	return t.townTextPathFor(t.dialogueBuilding, t.offer, t.npc)
+}
+
+// townGateTextPath is the line the gate answers with when nothing is on offer.
+// Its speech, speech/inn/mercenary/npc35p1.wav, follows from the leaf name.
+const townGateTextPath = mainPrefix + "text/inn/mercenary/npc35.txt"
+
+func (t *townScreen) townTextPathFor(building TownBuilding, offer TownOffer, npc int) (string, bool) {
+	if building == TownGate {
+		return townGateTextPath, true
+	}
+	if building == TownTavern {
+		return tavernTalkTextPath(npc, offer.Mission, t.sess.Town.Chapter())
+	}
+	mission := offer.Mission
+	if mission <= 0 {
+		mission = t.sess.Town.Chapter()
+	}
+	return TownBuildingTextPath(building, mission)
+}
+
+func (t *townScreen) townPayloadFor(building TownBuilding, offer TownOffer, npc int) []byte {
+	path, ok := t.townTextPathFor(building, offer, npc)
+	if !ok || t.in.Archives == nil || t.in.Archives.Containers == nil {
+		return nil
+	}
+	return installText(t.in.Archives.Containers, townDialogueSource.named(path), TextCode{}).bytes()
+}
+
+// openTownDialogue retains a constructed panel after a failed first lookup.
+// Missing resources remain outside the constructed-panel route.
+func (t *townScreen) openTownDialogue(building TownBuilding, offer TownOffer, npc int) bool {
+	_, ok := t.startInnTalk(t.innProfile(), innTalkRequest{building: building, offer: offer, npc: npc, plain: true})
+	return ok
+}
+
+// openOfferDialogue opens the conversation of one offered mission and
+// registers the offer with it, before any key is pressed. The conversation has
+// no accept or decline state: Enter, Escape and the button all turn the page
+// and close it, so what the player pressed decides nothing.
+func (t *townScreen) openOfferDialogue(building TownBuilding, offer TownOffer, npc int) bool {
+	_, ok := t.startInnTalk(t.innProfile(), innTalkRequest{building: building, offer: offer, npc: npc})
+	return ok
+}
+
+// commitInnQueue registers, in the order they were heard, the missions the
+// tavern's conversations queued during the visit that is ending.
+func (t *townScreen) commitInnQueue() {
+	queue := t.innQueue
+	t.innQueue = nil
+	if t.sess == nil || t.sess.Town == nil {
+		return
+	}
+	registerInnMissions(queue, func(mission int) {
+		if t.sess.Town.registerInnMission(mission) {
+			t.markWorldSelected(mission)
+		}
+	})
+}
+
+func registerInnMissions(queue []int, register func(int)) {
+	for _, mission := range queue {
+		register(mission)
+	}
+}
+
+// openMercenaryDialogue opens one candidate's own installed EN/RU payload.
+// A bad external file remains visible as a concise diagnostic instead of
+// silently substituting prose that no shipped candidate authored.
+func (t *townScreen) openMercenaryDialogue(typ int) {
+	t.startInnTalk(t.innProfile(), innTalkRequest{building: TownTavern, candidate: typ})
+}
+
+// townLines reads the game's own inn dialogue and pages its numbered parts.
+// A missionless NPC uses the live main mission in the leaf name, as the zero
+// InnMission arm does. A missing leaf or a payload with no parts is silent.
+func (t *townScreen) townLines() []string {
+	if t.talkDiagnostic != "" {
+		return []string{t.talkDiagnostic}
+	}
+	payload := t.townPayload()
+	dialogue := newTownDialogue(payload)
+	var lines []string
+	var pages talkCursor
+	for pages.open(payload); ; pages.next() {
+		if !dialogue.lookup(pages, t.talkAudience(), t.talkProfile()) {
+			break
+		}
+		lines = append(lines, dialogue.text)
+	}
+	return lines
+}
+
+// saveAdmitted is the campaign's save admission: an open town and no journey
+// home under way.
+func (t *townScreen) saveAdmitted() bool {
+	return t.campaignTown().savePoint() && (t.worldMap == nil || t.worldMap.returnMission == 0)
+}
+
+func (f *FrontEnd) TownScreen() ui.TownScreen {
+	book := townBookOf(f.Base().Profile)
+	entry, _ := book.entries().Town(chapterTown)
+	d := book.description(entry.ID, entry.Hooks)
+	if d.Host.CacheScreen && f.townUI != nil {
+		return f.townUI
+	}
+	t := &townScreen{shopController: shopController{shopChosen: shopNoShelf}, schoolCell: schoolNoSelection,
+		pages: map[string]*town.Scene{}, defaults: d, composed: newTownSceneState(f), tags: f.campaign().eventTags()}
+	if d.Host.StartsInTown {
+		t.start = f.startSecondCampaign
+	}
+	if WorldMapDescriptionFor(f.Base().Profile).Page.Build == "opening" {
+		t.mapArt = f.worldMapAssets
+	}
+	t.adapter = f.campaign().townAdapter(t)
+	f.bindTown(t)
+	if d.Host.CacheScreen {
+		f.townUI = t
+	}
+	if room := t.roomTipRules().Construct; room != "" {
+		t.loadRoomTip(room)
+	}
+	return t
+}
+
+// dialogueRoom is the room the open conversation stands over and returns to.
+func (t *townScreen) dialogueRoom() townRoom {
+	switch t.dialogueBuilding {
+	case TownShop:
+		return roomShop
+	case TownSchool:
+		return roomSchool
+	case TownGate:
+		return roomSquare
+	}
+	return roomTavern
+}
+
+// AtTownSurface reports whether the tavern or school shared-shell surface is
+// behind the current modal dialogue.
+func (t *townScreen) AtTownSurface() bool {
+	if t == nil {
+		return false
+	}
+	if t.room == roomTavern || t.room == roomSchool {
+		return true
+	}
+	return t.room == roomTalk && (t.dialogueBuilding == TownTavern || t.dialogueBuilding == TownSchool)
+}
+
+// composeShopFaces builds the portrait resolver a town conversation draws
+// through, and the character panel's own figure for every member.
+//
+// ONE COMPOSITION SERVES BOTH (SHOP-LIMIT-049). The dialogue's speaker figure
+// and the shop's character panel are the same picture of the same member in the
+// same equipment, so they are composed once, here, and read from
+// townScreen.shopFigures afterwards.
+// composeMemberFace composes member in his own equipment: the figure and slot
+// map a town pane shows. fallback is his slot-1 code while slot 1 is empty;
+// a matched hero appearance is written back to member, and the figure is
+// composed from member as it stood.
+func (in *InstallResources) composeMemberFace(member *mapload.PartyMember, id uint32, fallback func() (uint16, bool), lifted int) ui.InventorySubject {
+	var src entrySource
+	if in.Archives != nil {
+		src = in.Archives.Containers
+	}
+	m := *member
+	// eq IS mapload.EquipmentFromParty, collapsed off the same two-line
+	// Carry-over-Worn idiom shopview.go's refreshShopDrag collapsed onto
+	// (round-2 adversarial review, twelfth pass, C1 addendum) — see that
+	// call's own comment for why.
+	eq := mapload.EquipmentFromParty(m)
+	// SLOT 1'S FALLBACK GOES THROUGH shopWeaponFallbackCode (round-2
+	// adversarial review, third pass, counterexample 2's own duplication
+	// finding applied to this compositor too): the unconditional member.Weapon
+	// != nil test this replaced fired even when the code already sat in
+	// member's own pack — a member who unequipped his starting weapon
+	// mid-mission and finished it — drawing a weapon on the doll that
+	// shopSlot1Code's own discriminator (shoproom.go) no longer answers for
+	// the readers below the picture: the picture and the readers would
+	// disagree, DIV-085's own property broken, this time on the compositor's
+	// side instead of a reader's.
+	if occupied, _ := eq.Occupied(1); !occupied && fallback != nil {
+		if code, ok := fallback(); ok {
+			eq.SetCode(1, data.ItemCode(code))
+		}
+	}
+	if lifted != 0 {
+		eq.SetCode(lifted, 0)
+	}
+	// MERC-TYPE-001
+	if !m.Hired() && data.ComposesFigure(m.Class) {
+		if look := heroAppearance(nil, 0, m, in.Bodies, heroCreated); look.Matched {
+			member.Body, member.BodyDir, member.Class = string(look.Body), look.Dir, look.Class
+		}
+	}
+	return composeMemberPortraitLayered(src, in.Units, id, eq,
+		figureLayersFor(mapload.MemberLayers(m, in.Table), in.Table), m)
+}
+
+func (t *shopController) composeShopFaces() {
+	party := t.shopParty()
+	for i := range party {
+		mapload.NormalizePartyShieldLoadout(&party[i], t.in.Table)
+	}
+	// shopWeaponFallbackCode reads member.Weapon and member.WeaponMaterialized
+	// directly (round-2 adversarial review, fifth pass), so no per-room seeding
+	// is needed here any more: a party replaced by a completed mission or a
+	// restore carries its own members' own WeaponMaterialized bit, never a
+	// previous occupant's.
+	var src entrySource
+	if t.in.Archives != nil {
+		src = t.in.Archives.Containers
+	}
+
+	var playerFigure *image.RGBA
+	playerFigures := make(map[int]*image.RGBA)
+	t.shopFigures = make([]*image.RGBA, len(party))
+	t.shopFigureMasks = make([]*ui.SlotMask, len(party))
+	for i, member := range party {
+		subject := t.in.composeMemberFace(&party[i], uint32(i+1), func() (uint16, bool) { return t.shopWeaponFallbackCode(i) }, 0)
+		t.shopFigures[i] = subject.Figure
+		t.shopFigureMasks[i] = subject.SlotMask
+		if i == 0 {
+			playerFigure = subject.Figure
+		}
+		if member.Membership().Is(mapload.CompanionMember) {
+			playerFigures[member.CompanionID()] = subject.Figure
+		}
+	}
+	// A RECOMPOSITION INVALIDATES ANY CACHED SUPPRESSED PICTURE (1005 round
+	// 2): shopSuppressFigure was composed against the equipment as it stood
+	// before this call, and every caller of composeShopFaces just changed
+	// that equipment or entered a room the drag machine has not run in yet —
+	// refreshShopDrag rebuilds it the next frame a drag is actually live.
+	t.shopSuppressSlot, t.shopSuppressMember, t.shopSuppressFigure, t.shopSuppressMask = 0, 0, nil, nil
+	if t.shop.faces != nil {
+		t.shop.faces(src, party, playerFigure, playerFigures)
+	}
+}
+
+// mercenaryTalkPicture is the selected candidate's own picture for the town
+// dialogue. Human candidates reuse the inspection figure composed from the
+// same generated member and worn set as Hire. Siege candidates use their unit
+// class's flat tier portrait, which is the other arm of the normal actor
+// picture rule.
+//
+// The event part's NPC tag still owns the portrait window. It does not own the
+// picture on this owner-directed tavern path: none of the thirteen installed
+// candidate leaves has a live candidate actor in the town cast, so resolving
+// the tag through speakerResolver substitutes the party/player figure.
+func (t *townScreen) mercenaryTalkPicture(typ int) (*image.RGBA, bool) {
+	if t == nil || t.sess == nil {
+		return nil, false
+	}
+	members, ok := t.tavernSquad(typ, 1)
+	if !ok || len(members) != 1 {
+		return nil, false
+	}
+	m := members[0]
+	if data.ComposesFigure(m.Class) {
+		detail, _, _, ok := t.tavernCandidateDetail(typ)
+		return detail.Figure, ok && detail.Figure != nil
+	}
+	if t.in.Units == nil {
+		return nil, false
+	}
+	var src entrySource
+	if t.in.Archives != nil {
+		src = t.in.Archives.Containers
+	}
+	if t.resolver.portraits == nil {
+		t.resolver.portraits = make(map[string]*image.RGBA)
+	}
+	pic := classPortrait(src, t.in.Units.Classes[m.Class], m.FigureFace, t.resolver.portraits)
+	return pic, pic != nil
+}
+
+// A campaign offer may speak through a mercenary platoon record too (npc2
+// in chapter 110). Its window belongs to that unit picture, not to the
+// player's hero. Prefer a carried member's current loadout, then the same
+// installed candidate source used by the tavern's Talk action.
+func (t *townScreen) platoonTalkPicture(speaker int) (*image.RGBA, bool) {
+	if t.in.Table == nil {
+		return nil, false
+	}
+	if _, ok := t.in.Table.NPC.Mercenary(int32(speaker)); !ok {
+		return nil, false
+	}
+	for i, member := range t.sess.Carried {
+		if member.Membership().Matches(mapload.TavernMember, speaker) && i < len(t.shopFigures) && t.shopFigures[i] != nil {
+			return t.shopFigures[i], true
+		}
+	}
+	return t.mercenaryTalkPicture(speaker)
+}
+
+func (t *townScreen) atSquare() {
+	if t == nil {
+		return
+	}
+	t.squareView().EnterSquare()
+}
+
+// doneCount is how many missions the town has recorded finished.
+func (t *townScreen) doneCount() int {
+	n := 0
+	for _, m := range append(append([]int{}, t.in.Campaign.Value().Main...), t.in.Campaign.Value().Side...) {
+		if t.sess.Town.Done(m) {
+			n++
+		}
+	}
+	return n
+}
+
+// countOffering is how many of the tavern's rows actually hold a mission —
+// REG-SCN-064's zero sentinel is an NPC who is there and has nothing to give,
+// so he is listed and is not counted.
+func countOffering(offers []TownOffer) int {
+	n := 0
+	for _, o := range offers {
+		if o.Mission > 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// shelfRows is the shop's or the school's list.
+//
+// ONLY THE FIRST ROW IS CHOOSABLE, which is REG-SCN-064's "take element 0 on
+// entry and remove it" with the taking made a press rather than the entry: a
+// room that consumed an offer just for being walked into could not be looked
+// at.
+func (t *townScreen) shelfRows(b TownBuilding) []ui.TownRow {
+	ch := t.sess.Town.ChapterData()
+	var rows []ui.TownRow
+	if b == TownShop {
+		rows = append(rows, ui.TownRow{
+			Text: fmt.Sprintf("prices here run %d to %d    (trade is not yet available)", ch.ShopMin, ch.ShopMax),
+		})
+	} else {
+		rows = append(rows, ui.TownRow{
+			Text: "training is not yet available - what the school has today is work",
+		})
+	}
+	offers := t.sess.Town.Offers(b)
+	if len(offers) == 0 {
+		rows = append(rows, ui.TownRow{Text: "nothing on offer in this chapter"})
+		return rows
+	}
+	for k, o := range offers {
+		rows = append(rows, ui.TownRow{
+			Text:      fmt.Sprintf("mission %d%s", o.Mission, headMark(k)),
+			Choosable: k == 0,
+		})
+	}
+	return rows
+}
+
+func headMark(k int) string {
+	if k == 0 {
+		return "   <- take this"
+	}
+	return "   (behind the one above)"
+}
+
+// openBuildingDialogue opens the shipped shop or school conversation for the
+// head offer, which opening registers.
+func (t *townScreen) openBuildingDialogue(b TownBuilding, i int) ui.TownAction {
+	offers := t.sess.Town.Offers(b)
+	if i != 1 || len(offers) == 0 {
+		return ui.TownAction{}
+	}
+	t.composeShopFaces()
+	t.openOfferDialogue(b, offers[0], 0)
+	return ui.TownAction{}
+}
+
+// townLine is the headless report of a win that ends in the town: the
+// chapter it stands in, what each of the three buildings holds there, and
+// what the player walks in with.
+//
+// IT READS THE REAL TOWN AND GUESSES NOTHING. Every number below comes off the
+// same Town the windowed front end shows, after the same FinishMission call a
+// genuine win makes — so a headless run and a windowed one agree about what the
+// buildings are holding, which is the one thing a run with no window can
+// witness about a screen.
+//
+// IT NAMES NO SCREEN AND NO ROOM. What a door is called is the town screen's
+// own business; this states the campaign data behind it, so the line stays true
+// if the rooms are ever rearranged.
+func (f *FrontEnd) townLine(n int) string {
+	ch := f.Town.Chapter()
+	line := fmt.Sprintf("againrom: winning mission %d leads to the town, chapter %d", n, ch)
+	for _, b := range []TownBuilding{TownTavern, TownShop, TownSchool} {
+		var held []string
+		for _, o := range f.Town.Offers(b) {
+			if b == TownTavern {
+				held = append(held, fmt.Sprintf("npc %d -> %d", o.NPC, o.Mission))
+				continue
+			}
+			held = append(held, fmt.Sprintf("%d", o.Mission))
+		}
+		if len(held) == 0 {
+			continue
+		}
+		line += fmt.Sprintf("; %s holds %s", b, strings.Join(held, ", "))
+	}
+	cd := f.Town.ChapterData()
+	line += fmt.Sprintf("; shop prices %d-%d; gold %d; party %d",
+		cd.ShopMin, cd.ShopMax, f.Town.Gold(), len(f.NextParty()))
+	// The merchant's shelves, which are the one thing about 0157's screen a
+	// run with no window can witness: the ceiling that was applied and how
+	// many items each shelf drew under it.
+	if f.Shop != nil {
+		line += fmt.Sprintf("; merchant ceiling %d, shelves", f.Shop.Ceiling())
+		for shelf := ShopShelf(0); shelf < numShopShelves; shelf++ {
+			line += fmt.Sprintf(" %s %d", shelf, len(f.Shop.Shelf(shelf)))
+		}
+	}
+	return line
+}
+
+// bindTown hands the front end's components to a town screen.
+func (f *FrontEnd) bindTown(t *townScreen) *townScreen {
+	t.sess, t.in, t.pc = &f.CampaignSession, &f.InstallResources, &f.PersistenceContext
+	f.bindAudience()
+	if t.composed == nil {
+		t.composed = newTownSceneState(f)
+	}
+	if t.defaults == nil {
+		t.defaults = ROM1TownDescription()
+	}
+	t.bindTalk(t)
+	t.bindShop(t.hostShopRow())
+	t.mapPage()
+	t.bindServices(&f.RuntimeServices, &f.InstallResources, &f.Presentation)
+	t.openMission = f.MissionOpener
+	return t
+}
+
+func (t *townScreen) nextParty() []mapload.PartyMember {
+	return t.sess.nextParty(func() []mapload.PartyMember {
+		return MissionParty(t.in.StartWeapon.Value(), t.in.Bodies, t.in.Table)
+	})
+}
+
+// shopFaces is the town's part of a recomposition: a cached talk panel may
+// show a party member, and the conversation's portraits read the new figures.
+func (t *townScreen) shopFaces(src entrySource, party []mapload.PartyMember, playerFigure *image.RGBA, playerFigures map[int]*image.RGBA) {
+	// A cached talk panel may show a party member; the party just changed.
+	if t.tavernDetailType < 0 {
+		t.clearTavernDetail()
+	}
+	// THE TOWN HOLDS NO WORLD, so a speaker no cast answers takes the
+	// synthesised arm. That arm is deliberately bare: the school's quest giver
+	// is a portrait, not a hero whose starting equipment should be layered onto
+	// it. The tavern's client actors are the stock mercenary units, so a tavern
+	// resolver answers a Human record with the unit it admits, in that unit's
+	// own worn set (TAVERN-TALKPIC-016); the shop and the school have no cast.
+	t.resolver = speakerResolver{src: src, units: t.in.Units, npcFaces: t.in.NPCFaces,
+		portraits: make(map[string]*image.RGBA), figurePics: make(map[figureCacheKey]*image.RGBA),
+		playerFigure: playerFigure, playerFigures: playerFigures}
+	if t.room == roomTavern {
+		t.resolver.cast = t.tavernSpeakerCast()
+	}
+	if dir, ok := playerDirection(party); ok {
+		t.resolver.cast.playerDir, t.resolver.cast.hasPlayer = dir, true
+	}
+}

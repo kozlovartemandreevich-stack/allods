@@ -1,0 +1,622 @@
+package game
+
+import (
+	"encoding/binary"
+	"fmt"
+
+	"againrom/pkg/sim"
+)
+
+// HERO-CADENCE-023/112/114 own +54/+58/+6c/+136 and the two
+// intervening actor turns. The common deadline producer owns +138.
+// No client animation frame is encoded here.
+func projectSavedActorActions(state *SnapshotSAVDocument, world *sim.World, loaded *SnapshotSAVDocument) error {
+	entities := world.Entities()
+	byID := map[sim.EntityID]sim.Entity{}
+	for _, e := range entities {
+		byID[e.ID] = e
+	}
+	// A body joined to an original dead record has its words written by the
+	// dead record.
+	recorded := map[sim.EntityID]bool{}
+	for _, d := range world.OriginalDeadActors() {
+		recorded[d.ID] = true
+	}
+	boundaryIdleMotion, castMotion := map[sim.EntityID]bool{}, map[sim.EntityID]bool{}
+	motions, _, _, _ := world.SavedActorMotions()
+	for _, motion := range motions {
+		if motion.Current && motion.ActorAction == 0 {
+			boundaryIdleMotion[motion.Entity] = true
+		}
+		if motion.Current && (motion.ActorAction == 0xd || motion.ActorAction == 0xe) {
+			castMotion[motion.Entity] = true
+		}
+	}
+	boundaryIdleOrder := map[sim.EntityID]bool{}
+	_, orders, _ := world.SavedGroups()
+	for _, order := range orders {
+		if order.Raw[9] == 0 {
+			boundaryIdleOrder[order.Entity] = true
+		}
+	}
+	// The World drops an attack target that names a body below the targetable
+	// floor. Until the World advances past the restore, it holds the order
+	// words the LOAD read, so a save before the first tick does not turn a
+	// restored order into a half-cleared one.
+	for _, b := range state.Actors {
+		if b.Retired {
+			continue
+		}
+		e, ok := byID[b.EntityID]
+		if !ok {
+			return fmt.Errorf("SAV action actor %d is absent", b.EntityID)
+		}
+		r := &state.Document.Objects[b.ObjectIndex-1]
+		credit := uint32(0)
+		var err error
+		if e.HasKillCredit {
+			credit, err = savedCurrentOrderActorKey(state, entities, e.KillCreditSource)
+			if err != nil {
+				return worldSaveUnsupportedf("actor %d credit: %v", e.ID, err)
+			}
+		} else if e.Alive() || e.Dying() {
+			credit = loadedBodyReference(state, loaded, r, "U40")
+		}
+		// SAV-908 repairs this raw actor word on world LOAD; Effect+44 has
+		// a different, omitted serializer and is deliberately not inferred.
+		savedObjectSetValue(r, "U40", credit)
+		savedObjectSetValue(r, "U48", uint32(uint8(e.KillCreditSpell)))
+		if !e.Alive() && !e.Dying() {
+			if !recorded[e.ID] {
+				writeBodyReferences(state.Document, r, e.BodyReferences)
+			}
+			if frozen := e.HeldOrder; frozen.Kind == sim.HeldOrderFrozen {
+				mustSetRaw(r, "U58", binary.LittleEndian.AppendUint32(nil, frozen.Phase))
+				savedObjectSetValue(r, "U136", frozen.Complete)
+			}
+			continue
+		}
+		bodyOrder := e.HeldOrder
+		keepLoadedOrder := bodyOrder.Kind == sim.HeldOrderBody
+		if keepLoadedOrder {
+			body, present := byID[bodyOrder.Target]
+			keepLoadedOrder = present && !body.OrdinaryTargetable() && !e.HasAttackTarget && !e.HasPendingAttackTarget && !e.Retreat.Known && e.PendingOrder.Kind == sim.PendingNone
+		}
+		if keepLoadedOrder {
+			bodyKey, err := currentActionTargetKey(state, world, bodyOrder.Target, sim.AttackTargetUnit)
+			if err != nil {
+				return worldSaveUnsupportedf("actor %d restored order: %v", e.ID, err)
+			}
+			mustSetRaw(r, "U58", binary.LittleEndian.AppendUint32(nil, bodyOrder.Phase))
+			savedObjectSetValue(r, "U5C", bodyKey)
+			savedObjectSetValue(r, "U6C", bodyOrder.Countdown)
+			savedObjectSetValue(r, "U136", bodyOrder.Complete)
+		}
+		key, phase, complete := uint32(0), uint32(0), uint32(0)
+		if e.HasAttackTarget || e.Retreat.Known {
+			if e.HasAttackTarget {
+				key, err = currentActionTargetKey(state, world, e.AttackTarget, e.AttackTargetKind)
+				if err != nil {
+					return worldSaveUnsupportedf("actor %d attack: %v", e.ID, err)
+				}
+			}
+			switch e.AttackPhase {
+			case sim.AttackReady:
+			case sim.AttackCharging, sim.AttackCasting:
+				phase = 5
+			case sim.AttackRelaxing:
+				phase = 7
+			case sim.AttackBoundaryOne:
+				complete = 1
+			case sim.AttackBoundaryTwo:
+			default:
+				return worldSaveUnsupportedf("actor %d attack phase is unavailable", e.ID)
+			}
+			// HERO-DYINGTICK-145: the per-tick dying branch force-clears U50/U54
+			// every dying tick and never reaches the order machine, so a dying
+			// actor's own U54 is always its idle value here, not the attacking
+			// one the alive arm below writes; the motion producer already holds
+			// that field for a dying actor, and this write must not override it.
+			if e.Alive() && e.Transit == 0 && !e.Turning() && !world.ActorMotionActive(e.ID) {
+				action := uint32(3)
+				progress := byte(1)
+				if e.AttackPhase == sim.AttackBoundaryTwo ||
+					e.AttackPhase == sim.AttackBoundaryOne && boundaryIdleMotion[e.ID] && boundaryIdleOrder[e.ID] {
+					action, progress = 0, 0
+				}
+				mustSetRaw(r, "U54", binary.LittleEndian.AppendUint32(nil, action))
+				for i := range r.Raw {
+					if r.Raw[i].Name == "U158" {
+						r.Raw[i].Bytes[9] = progress
+					}
+				}
+			}
+		}
+		// LOAD reads action 0xd/0xe at phase 7 as cast wait (DIV-3357). While
+		// the imported cast action is the actor's current motion, that wait is
+		// written back as the recovery it was read from: phase 7 and the
+		// remaining wait as countdown.
+		recovery := castMotion[e.ID] && e.Alive() && e.CastWait != 0 && !keepLoadedOrder &&
+			!e.HasAttackTarget && !e.Retreat.Known && e.PendingOrder.Kind == sim.PendingNone
+		if recovery {
+			phase = 7
+		}
+		if e.Retreat.Known && e.Retreat.Complete {
+			complete = 1
+		}
+		if !keepLoadedOrder {
+			mustSetRaw(r, "U58", binary.LittleEndian.AppendUint32(nil, phase))
+		}
+		if e.Retreat.Known && e.Alive() {
+			order, err := savedMotionRaw(r, "U158", 148)
+			if err != nil {
+				return err
+			}
+			retained := sim.SavedActorOrder{}
+			copy(retained.Raw[:], order)
+			current := sim.ProjectActorRetreatOrder(e, retained)
+			mustSetRaw(r, "U50", binary.LittleEndian.AppendUint32(nil, current.State))
+			copy(order[2:4], current.Raw[2:4])
+			copy(order[8:10], current.Raw[8:10])
+			action := uint32(0)
+			switch e.Retreat.Progress {
+			case 0:
+				if e.HasAttackTarget && e.AttackPhase != sim.AttackReady {
+					action = 3
+				}
+			case 1:
+				action = 3
+			case 3:
+				action = 1
+			case 4:
+				action = 0x1a
+			}
+			if e.Retreat.Progress != 2 {
+				mustSetRaw(r, "U54", binary.LittleEndian.AppendUint32(nil, action))
+			}
+		}
+		if !keepLoadedOrder {
+			// An idle actor's residue holds its loaded order words until the
+			// World runs an order; its target word may name a body the World
+			// does not hold as an entity.
+			if !e.HasAttackTarget && !e.Retreat.Known && e.HeldOrder.Kind == sim.HeldOrderResidue {
+				key = loadedBodyReference(state, loaded, r, "U5C")
+			}
+			savedObjectSetValue(r, "U5C", key)
+		}
+		if e.HasPendingAttackTarget {
+			pending, err := currentActionTargetKey(state, world, e.PendingAttackTarget, e.PendingAttackTargetKind)
+			if err != nil {
+				return worldSaveUnsupportedf("actor %d pending attack: %v", e.ID, err)
+			}
+			order, err := savedMotionRaw(r, "U158", 148)
+			if err != nil {
+				return err
+			}
+			binary.LittleEndian.PutUint32(order[0x0c:], pending)
+		}
+		// The wire timer is a byte. A wider native retained interval is
+		// explicitly carried by Actions; never modulo-truncate its next tick.
+		if !keepLoadedOrder {
+			countdown := worldOrderCountdown(e)
+			if recovery {
+				countdown = uint32(e.CastWait)
+			}
+			if residue := e.HeldOrder; residue.Kind == sim.HeldOrderResidue {
+				if complete == 0 {
+					complete = residue.Complete
+				}
+				if countdown == 0 {
+					countdown = residue.Countdown
+				}
+			}
+			savedObjectSetValue(r, "U6C", countdown)
+			savedObjectSetValue(r, "U136", complete)
+		}
+		if p := e.PendingOrder; p.Kind != sim.PendingNone {
+			order, err := savedMotionRaw(r, "U158", 148)
+			if err != nil {
+				return err
+			}
+			order[8] = 0
+			switch p.Kind {
+			case sim.PendingPickup:
+				mustSetRaw(r, "U50", binary.LittleEndian.AppendUint32(nil, 2))
+				binary.LittleEndian.PutUint16(order[0xa:], uint16(uint8(p.X))|uint16(uint8(p.Y))<<8)
+				if p.RowAdmitted {
+					order[8] = 7
+					action := uint32(2)
+					order[9] = 0
+					if e.Transit != 0 || world.ActorMotionActive(e.ID) {
+						action, order[9] = 1, 3
+					}
+					mustSetRaw(r, "U54", binary.LittleEndian.AppendUint32(nil, action))
+				}
+			case sim.PendingPickupComplete:
+				mustSetRaw(r, "U50", binary.LittleEndian.AppendUint32(nil, 0xc))
+				binary.LittleEndian.PutUint32(order[0x50:], 1)
+				if p.RowAdmitted {
+					order[9] = 0
+					mustSetRaw(r, "U54", binary.LittleEndian.AppendUint32(nil, 0))
+				}
+			case sim.PendingActorCast, sim.PendingCellCast:
+				code := uint32(0xd)
+				if p.Kind == sim.PendingCellCast {
+					code = 0xe
+				}
+				mustSetRaw(r, "U50", binary.LittleEndian.AppendUint32(nil, code))
+				target, err := currentActionTargetKey(state, world, p.Target, sim.AttackTargetUnit)
+				if err != nil {
+					return err
+				}
+				if p.Kind == sim.PendingCellCast {
+					target = 0
+				}
+				refs, _ := savedObjectRefs(r, "Spells")
+				spellKey, reach := uint32(0), byte(0)
+				if p.Spell >= 1 && int(p.Spell) <= len(refs) && refs[p.Spell-1] != 0 {
+					sr := &state.Document.Objects[refs[p.Spell-1]-1]
+					spellKey, err = savedStructureValue(sr, "This")
+					if err != nil {
+						return err
+					}
+					value, err := savedStructureValue(sr, "S09")
+					if err != nil {
+						return err
+					}
+					reach = byte(value)
+				}
+				var raw [144]byte
+				copy(raw[:], order)
+				raw = sim.ProjectCastOrderOperands(raw, target, spellKey, p.X, p.Y, reach, p.Kind == sim.PendingCellCast)
+				copy(order, raw[:])
+				if p.RowAdmitted {
+					if spellKey != 0 {
+						savedObjectSetValue(r, "U44", spellKey)
+					}
+					order[8], order[9] = sim.CastOrderKind(p.Kind == sim.PendingCellCast), 2
+					x, y := p.X, p.Y
+					if p.Kind == sim.PendingActorCast {
+						x, y = byID[p.Target].X, byID[p.Target].Y
+					}
+					mustSetRaw(r, "U54", binary.LittleEndian.AppendUint32(nil, code))
+					savedObjectSetValue(r, "U5C", target)
+					savedObjectSetValue(r, "U60", uint32(uint8(x)))
+					savedObjectSetValue(r, "U61", uint32(uint8(y)))
+					savedObjectSetValue(r, "U64", spellKey)
+				}
+			}
+		}
+		if e.Alive() {
+			keepLoadedActionLinks(state, loaded, world, entities, e, r,
+				keepLoadedOrder || e.HasAttackTarget || e.Retreat.Known || e.PendingOrder.Kind != sim.PendingNone)
+		}
+	}
+	return nil
+}
+
+// The document's existing actor bindings provide the map. An unresolved raw
+// attribution key becomes null (SAV-908); no archive ordinal, ALM ID or
+// Token.Reference substitutes for it. The action decoder admits physical
+// phases only. Other original actions retain their existing admission policy.
+func importSavedActorActions(ms *Mission, state *SnapshotSAVDocument) error {
+	if state == nil || state.Document == nil {
+		return nil
+	}
+	keys := savedActorKeysOf(state)
+	if keys.err != nil {
+		return keys.err
+	}
+	if keys.repeated {
+		return fmt.Errorf("SAV action actor key is ambiguous")
+	}
+	// The byte form's own UnmarshalBinary (binary.go, normaliseTargetReferences)
+	// silently drops every attack reference naming a body no longer
+	// OrdinaryTargetable (HP <= -10; target.go's clearInvalidTargetReferences).
+	// That is a standing world invariant, not something this reader may leave
+	// to a later round trip to enforce: a decode that restores a target on such
+	// a body would sit correct in memory right up until the first native
+	// SAVE/LOAD silently stripped it (witnessed on the synthetic-terminal-
+	// zero-timer fixture, mapID 54/entity 25 at HP -10), which is a decode bug
+	// here, not a byte-form one. Applying the same admission at decode time
+	// keeps the restored state consistent whether or not a round trip ever runs.
+	byIDForTargeting := map[sim.EntityID]sim.Entity{}
+	for _, e := range ms.World.Entities() {
+		byIDForTargeting[e.ID] = e
+	}
+	var batch []sim.OriginalActorAction
+	held := map[sim.EntityID]sim.HeldOrder{}
+	bodyKeys := keys.BodyNames(ms.World.OriginalDeadActors())
+	// A dead actor's order words stay as loaded: no order machine runs on it.
+	// A late corpse has no action record; its frozen words are read here.
+	freeze := func(id sim.EntityID, phase, complete uint32) {
+		if e, ok := byIDForTargeting[id]; ok && !e.Alive() && !e.Dying() && (phase != 0 || complete != 0) {
+			held[id] = sim.HeldOrder{Kind: sim.HeldOrderFrozen, Phase: phase, Complete: complete}
+		}
+	}
+	for i := range state.Document.Objects {
+		r := &state.Document.Objects[i]
+		key, err := savedStructureValue(r, "Identity")
+		body, ok := bodyKeys[key]
+		if err != nil || !ok || r.Class != "Human" && r.Class != "Unit" {
+			continue
+		}
+		phase, err := savedMotionRaw(r, "U58", 4)
+		if err != nil {
+			return err
+		}
+		complete, _ := savedStructureValue(r, "U136")
+		freeze(body, binary.LittleEndian.Uint32(phase), complete)
+	}
+	// A point cast in flight names its Spell object by key (U64); the Spell's
+	// S08 is the spell id.
+	spellIDs := map[uint32]uint32{}
+	for i := range state.Document.Objects {
+		r := &state.Document.Objects[i]
+		if r.Class != "Spell" {
+			continue
+		}
+		key, err := savedStructureValue(r, "This")
+		id, idErr := savedStructureValue(r, "S08")
+		if err == nil && idErr == nil && key != 0 {
+			spellIDs[key] = id
+		}
+	}
+	var pointCasts []sim.OriginalPointCast
+	for _, b := range state.Actors {
+		r := &state.Document.Objects[b.ObjectIndex-1]
+		value := func(name string) uint32 { v, _ := savedStructureValue(r, name); return v }
+		a := sim.OriginalActorAction{Entity: b.EntityID, CreditSpell: int8(value("U48"))}
+		a.Credit, a.HasCredit = keys.Resolve(value("U40"))
+		// LOAD maps the credit through every registered object, a body's
+		// included (SAV-908); a body the World holds as an entity keeps it.
+		if body, ok := bodyKeys[value("U40")]; ok && !a.HasCredit {
+			_, entity := byIDForTargeting[body]
+			a.Credit, a.HasCredit = body, entity
+		}
+		// HERO-DYINGTICK-145/AI-332: a dying (Stage != 0) record's order block
+		// is not special-cased by LOAD. Order::Serialize copies its own fixed
+		// block through one raw archive read/write pair regardless of stage,
+		// so a dying actor's attack target/phase/countdown restore exactly the
+		// same way an alive one's do; the per-tick dying branch that never
+		// reaches the order machine is why they hold the frozen value in the
+		// first place, not a reason for this reader to skip them.
+		actionRaw, err := savedMotionRaw(r, "U54", 4)
+		if err != nil {
+			return err
+		}
+		phaseRaw, err := savedMotionRaw(r, "U58", 4)
+		if err != nil {
+			return err
+		}
+		order, err := savedMotionRaw(r, "U158", 148)
+		if err != nil {
+			return err
+		}
+		stateRaw, err := savedMotionRaw(r, "U50", 4)
+		if err != nil {
+			return err
+		}
+		switch v := binary.LittleEndian.Uint32(stateRaw); v {
+		case 3, 8, 0xa, 0xb, 0xc, 0x11, 0x17:
+			// savedActorStateSupported's own raw order-state set (1, 3, 8, 0xa,
+			// 0xb, 0xc; savedgroupsai.go) is a DIFFERENT enum from sim's own
+			// Entity.ActorState (world.go): the two agree at engage(3),
+			// defend(8), patrol(0xa), guard(0xb) and acquire(0xc), but
+			// ActorState has no code 1 at all (pickup-completion is 2, never
+			// reached by this raw continuation field) — actorStateDefined
+			// rejects it and the native encoder refuses on that account
+			// (ActorRegistry1111/game0001.sav, CurrentWorldProjectileRefusal1170,
+			// entity 8/56 witnessed with raw U50=1). Forwarding raw 1 here was
+			// carrying the wrong enum's membership across; omit it so that raw
+			// state leaves ActorState at its no-override zero value instead.
+			a.ActorState, a.PostX, a.PostY = uint8(v), int32(order[0]), int32(order[1])
+		}
+		action, phase := binary.LittleEndian.Uint32(actionRaw), binary.LittleEndian.Uint32(phaseRaw)
+		freeze(b.EntityID, phase, value("U136"))
+		// A book cast in recovery keeps its countdown; the caster starts no
+		// cast before it ends (MAGIC-CADENCE-126, DIV-3357).
+		if (action == 0xd || action == 0xe) && phase == 7 && value("U6C") <= 255 {
+			a.CastWait = uint8(value("U6C"))
+		}
+		// State 14 in sub-phase 5 is a point cast counting down to its
+		// application (MAGIC-TELEPORT-370, SAV-1254).
+		if id, known := spellIDs[value("U64")]; action == 14 && phase == 5 && known && id <= 0xffff && value("U6C") <= 255 {
+			pointCasts = append(pointCasts, sim.OriginalPointCast{Entity: b.EntityID, Spell: uint16(id),
+				X: int32(value("U60")), Y: int32(value("U61")), Countdown: uint8(value("U6C"))})
+		}
+		// A move order (state 1, order+8 1) carries the key of the last victim in
+		// its order+0c, and the saved step goes on as saved: no attack is
+		// restored from it (AI-1252, SAV-1638).
+		movesOnly := binary.LittleEndian.Uint32(stateRaw) == 1 && order[8] == 1
+		if !movesOnly && (action == 0 || action == 1 || action == 2 || action == 3) {
+			a.Target, a.HasTarget = keys.Resolve(value("U5C"))
+			if body, ok := bodyKeys[value("U5C")]; ok && !a.HasTarget && (phase == 5 || phase == 7) {
+				// A late corpse has no action record; its order stays on the body.
+				holdBodyOrder(held, byIDForTargeting, b.EntityID, body, phase, value("U6C"), value("U136"))
+			}
+			if a.HasTarget && a.Target == b.EntityID {
+				// A boundary-phase idle actor (AreaDamage1164/1111/1170 corpus
+				// fixtures, witnessed at full HP with U54=U58=U6C=0) carries its
+				// own Identity key back in U5C: this raw record's null-target
+				// convention is self-reference, not the omitted 0 that "SAV
+				// action actor key is ambiguous" above already reserves.
+				// sim.ImportOriginalActorActions treats target==self as
+				// definitionally invalid (never a real attack), so this parses
+				// as no restored target rather than a hard load failure.
+				a.HasTarget = false
+			}
+			if a.HasTarget {
+				if source, ok := byIDForTargeting[b.EntityID]; !ok || (!source.Alive() && !source.Dying()) {
+					// HERO-DYINGTICK-145's frozen-order window is bounded by
+					// Dying() itself: projectSavedActorActions stops updating
+					// U54/U58/U5C/U6C/U158 the same tick a source leaves it
+					// (its own !Alive()&&!Dying() gate), so a record for a
+					// source that has decayed past that point carries only a
+					// stale leftover from an earlier stage, not a continuing
+					// order. sim.ImportOriginalActorActions refuses such a
+					// source outright rather than silently drop it, so this
+					// reader normalises it first, the same way a self-
+					// reference already is above.
+					a.HasTarget = false
+				}
+			}
+			if a.HasTarget {
+				if target, ok := byIDForTargeting[a.Target]; !ok || !target.OrdinaryTargetable() {
+					// The dying/late-corpse import that ran ahead of this one
+					// (applyOriginalDead/applyOriginalDying, both pre-existing)
+					// already carried this body past the finishing-blow floor;
+					// no live attacker keeps a real order on it. Same normal-
+					// isation as the self-reference case above.
+					if ok && (phase == 5 || phase == 7) {
+						holdBodyOrder(held, byIDForTargeting, b.EntityID, a.Target, phase, value("U6C"), value("U136"))
+					}
+					a.HasTarget = false
+				}
+			}
+			if a.HasTarget {
+				a.Phase, a.Countdown, a.HasTarget = originalAttackCycle(phase, value("U136"), action, order[9], value("U6C"))
+				if a.Phase == sim.AttackCharging && savedWeaponCastBorrow(state.Document, r) {
+					a.Phase = sim.AttackCasting
+				}
+			}
+		}
+		if a.HasTarget && a.Phase != sim.AttackReady && a.ActorState == 3 && value("Stage") == 0 && order[9] == 1 && (order[8] == 0 || order[8] == 2 || order[8] == 5 || order[8] == 6) {
+			pending, present := keys.Resolve(binary.LittleEndian.Uint32(order[0x0c:]))
+			actor, actorPresent := byIDForTargeting[a.Entity]
+			if target, ok := byIDForTargeting[pending]; present && ok && target.OrdinaryTargetable() && pending != a.Entity && pending != a.Target && actorPresent && !actor.HasTarget && actor.Transit == 0 {
+				a.PendingAttackTarget, a.HasPendingAttackTarget = pending, true
+			}
+		}
+		batch = append(batch, a)
+	}
+	if err := ms.World.ImportOriginalActorActions(batch); err != nil {
+		return err
+	}
+	took := map[sim.EntityID]bool{}
+	for _, a := range batch {
+		took[a.Entity] = a.HasTarget
+	}
+	for i := range state.Actors {
+		state.Actors[i].tookTarget = took[state.Actors[i].EntityID]
+	}
+	ms.World.ImportOriginalPointCasts(pointCasts)
+	if err := holdOrderResidues(state, ms.World, held); err != nil {
+		return err
+	}
+	rows := make([]sim.HeldOrderRecord, 0, len(held))
+	for _, e := range ms.World.Entities() {
+		if o, ok := held[e.ID]; ok {
+			rows = append(rows, sim.HeldOrderRecord{ID: e.ID, Order: o})
+		}
+	}
+	if err := ms.World.RestoreHeldOrders(rows); err != nil {
+		return err
+	}
+	// A body keeps its order words as loaded; its dead record takes them
+	// when it is retired. A body joined to an original dead record already
+	// carries them there.
+	recorded := map[sim.EntityID]bool{}
+	for _, d := range ms.World.OriginalDeadActors() {
+		recorded[d.ID] = true
+	}
+	var bodies []sim.BodyReferenceRecord
+	for _, b := range state.Actors {
+		if e, ok := byIDForTargeting[b.EntityID]; ok && !e.Alive() && !e.Dying() && !recorded[b.EntityID] {
+			bodies = append(bodies, sim.BodyReferenceRecord{ID: b.EntityID, References: bodyRecordReferences(state.Document, &state.Document.Objects[b.ObjectIndex-1])})
+		}
+	}
+	return ms.World.RestoreBodyReferences(bodies)
+}
+
+// originalAttackCycle maps a targeted order's sub-phase U58, completion byte
+// U136, action word U54, progress ord+9 and countdown U6C to the World's
+// attack phase and count; ok is false for a sub-phase the World has no arm
+// for. Phase 0 never reads U6C, so a byte left there is stale and a boundary
+// owes nothing (HERO-CROSSHOLD-146, HERO-CADENCE-112).
+func originalAttackCycle(phase, complete, action uint32, progress byte, countdown uint32) (sim.AttackPhase, int32, bool) {
+	switch phase {
+	case 5:
+		return sim.AttackCharging, int32(countdown), true
+	case 7:
+		return sim.AttackRelaxing, int32(countdown), true
+	case 0:
+		if complete != 0 {
+			return sim.AttackBoundaryOne, 0, true
+		}
+		if action == 0 && progress == 0 {
+			return sim.AttackBoundaryTwo, 0, true
+		}
+		return sim.AttackReady, int32(countdown), true
+	}
+	return sim.AttackReady, int32(countdown), false
+}
+
+// holdOrderResidues keeps the completion and countdown bytes of a living
+// actor in sub-phase 0 where they differ from the words the World writes for
+// it: no order cycle reads them before a charge start overwrites them
+// (HERO-CROSSHOLD-146, HERO-CADENCE-112).
+func holdOrderResidues(state *SnapshotSAVDocument, w *sim.World, held map[sim.EntityID]sim.HeldOrder) error {
+	var books map[uint16]uint32
+	if !w.ResidueOverBookCasts() {
+		books, _ = currentCastObjects(state.Document)
+	}
+	byID := map[sim.EntityID]sim.Entity{}
+	for _, e := range w.Entities() {
+		byID[e.ID] = e
+	}
+	for _, b := range state.Actors {
+		e, ok := byID[b.EntityID]
+		if _, taken := held[b.EntityID]; b.Retired || !ok || taken || !e.Alive() || books[b.ObjectIndex] != 0 {
+			continue
+		}
+		r := &state.Document.Objects[b.ObjectIndex-1]
+		phase, err := savedMotionRaw(r, "U58", 4)
+		if err != nil {
+			return err
+		}
+		complete, err := savedStructureValue(r, "U136")
+		if err != nil {
+			return err
+		}
+		countdown, err := savedStructureValue(r, "U6C")
+		if err != nil {
+			return err
+		}
+		if binary.LittleEndian.Uint32(phase) != 0 {
+			continue
+		}
+		residue := sim.HeldOrder{Kind: sim.HeldOrderResidue}
+		if worldOrderComplete(e) == 0 {
+			residue.Complete = complete
+		}
+		if worldOrderCountdown(e) == 0 {
+			residue.Countdown = countdown
+		}
+		if residue.Complete != 0 || residue.Countdown != 0 {
+			held[b.EntityID] = residue
+		}
+	}
+	return nil
+}
+
+// worldOrderComplete and worldOrderCountdown are the completion and countdown
+// bytes the World's own attack and retreat state give an actor.
+func worldOrderComplete(e sim.Entity) uint32 {
+	if (e.HasAttackTarget || e.Retreat.Known) && e.AttackPhase == sim.AttackBoundaryOne || e.Retreat.Known && e.Retreat.Complete {
+		return 1
+	}
+	return 0
+}
+
+func worldOrderCountdown(e sim.Entity) uint32 {
+	return uint32(min(max(e.AttackCountdown, 0), 255))
+}
+
+// holdBodyOrder keeps a live actor's order on a body the World does not
+// target until the World advances.
+func holdBodyOrder(held map[sim.EntityID]sim.HeldOrder, byID map[sim.EntityID]sim.Entity, id, body sim.EntityID, phase, countdown, complete uint32) {
+	if e, ok := byID[id]; ok && (e.Alive() || e.Dying()) {
+		held[id] = sim.HeldOrder{Kind: sim.HeldOrderBody, Target: body, Phase: phase, Countdown: countdown, Complete: complete}
+	}
+}

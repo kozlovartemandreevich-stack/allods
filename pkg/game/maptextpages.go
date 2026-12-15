@@ -1,0 +1,325 @@
+package game
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"againrom/pkg/locale"
+	"againrom/pkg/mod"
+	"againrom/pkg/scriptprofile"
+	"againrom/pkg/ui"
+	"againrom/pkg/words"
+)
+
+func (s *mapInspectionEdits) exportPageTree(folder string, recorded []string) (map[string][]byte, error) {
+	files := map[string][]byte{}
+	// Recorded pages lie under the old test play root or beside a recorded map.
+	readRecorded := func(dir string, names []string) error {
+		roots := []string{testPlayTexts + "/"}
+		for _, name := range names {
+			if ext := filepath.Ext(name); mod.IsMissionFile(name) && (ext == mod.MapExt || ext == mod.ExtendedMapExt) {
+				roots = append(roots, mod.MissionPlace{Map: name}.Pages("")+"/")
+			}
+		}
+		for _, name := range names {
+			i := slices.IndexFunc(roots, func(root string) bool { return strings.HasPrefix(name, root) })
+			if i < 0 {
+				continue
+			}
+			rel := strings.TrimPrefix(name, roots[i])
+			if !pageTreeName(rel) {
+				continue
+			}
+			b, _, err := mod.ReadInside(dir, name)
+			if err != nil {
+				return err
+			}
+			files[rel] = b
+		}
+		return nil
+	}
+	if err := readRecorded(folder, recorded); err != nil {
+		return nil, err
+	}
+	x := s.inspector
+	if x.mod != nil {
+		if entry, ok := x.mod.entryFor(s.source); ok {
+			if x.mod.owned {
+				names, err := missionPackageOwnership(x.mod.dir, editorPackageRecord, nil)
+				if err != nil {
+					return nil, err
+				}
+				if err := readRecorded(x.mod.dir, names); err != nil {
+					return nil, err
+				}
+			} else if entry.Texts != "" {
+				root := entry.Texts
+				if tail := filepath.Base(root); locale.Known(tail) {
+					root = filepath.ToSlash(filepath.Dir(root))
+				}
+				if err := readPageTree(x.mod.dir, root, files, false, x.pageLanguage()); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if source, ok := mapHostPath(ui.ParseMapSource(s.source), x.archives); ok {
+		if err := readPageTree(filepath.Dir(source), filepath.Base(mapTextFolder(source)), files, true, x.pageLanguage()); err != nil {
+			return nil, err
+		}
+	}
+	// The pages the map's own file holds inside come before its folder's, as
+	// mod.Mission.ReadTexts reads them.
+	inside, _, err := s.sourceTexts()
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(files, inside)
+	var saved editorWorkspaceState
+	_ = json.Unmarshal(s.savedWorkspace, &saved)
+	lang := x.pageLanguage()
+	otherLang := locale.Other(lang)
+	for name, b := range s.workspace.ownPages() {
+		_, localized := files[lang+"/"+name]
+		_, common := files[name]
+		// An unchanged page from the other language's folder stays there.
+		other, fromOther := files[otherLang+"/"+name]
+		fromOther = fromOther && bytes.Equal(other, b)
+		if before, exists := saved.Pages[name]; !exists || !bytes.Equal(before, b) || (!localized && !common && !fromOther) {
+			files[lang+"/"+name] = bytes.Clone(b)
+		}
+	}
+	for name, b := range files {
+		if !pageTreeName(name) || len(b) > mod.MaxFileBytes {
+			return nil, fmt.Errorf(words.For(lang).Text("editor.pages.invalid"), name)
+		}
+	}
+	return files, nil
+}
+
+func pageTreeName(name string) bool {
+	parts := strings.Split(name, "/")
+	return (len(parts) == 1 || len(parts) == 2 && editorOrdinaryFilename(parts[0])) && missionPageName(parts[len(parts)-1]) && editorOrdinaryFilename(parts[len(parts)-1])
+}
+
+func readPageTree(dir, root string, files map[string][]byte, strict bool, lang string) error {
+	read := func(relative, prefix string) ([]os.DirEntry, error) {
+		entries, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(relative)))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		count := 0
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			name := prefix + e.Name()
+			if !pageTreeName(name) {
+				if !strict {
+					continue
+				}
+				return nil, fmt.Errorf(words.For(lang).Text("editor.pages.invalid"), filepath.Join(dir, filepath.FromSlash(relative), e.Name()))
+			}
+			count++
+			if count > mod.MaxMissionTexts {
+				return nil, fmt.Errorf(words.For(lang).Text("editor.err.pages.many"), relative, mod.MaxMissionTexts)
+			}
+			b, _, err := mod.ReadInside(dir, relative+"/"+e.Name())
+			if err != nil {
+				return nil, err
+			}
+			files[name] = b
+		}
+		return entries, nil
+	}
+	entries, err := read(root, "")
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() && editorOrdinaryFilename(e.Name()) {
+			if _, err := read(root+"/"+e.Name(), e.Name()+"/"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (x *MapInspector) pageLanguage() string {
+	if x.archives == nil {
+		return locale.Fallback
+	}
+	return words.Language(x.archives.Base.Profile.Language)
+}
+
+func mapTextFolder(path string) string { return mod.MissionPlace{Map: path}.Pages("") }
+
+// editorPages is the pages the editor shows for the map at source: the
+// install's pages of its mission, then the mod entry's, then the map's own
+// folder, resolved by mod.ResolvePages.
+func (x *MapInspector) editorPages(source string) *mod.MissionPages {
+	p := &mod.MissionPages{ID: filepath.Base(source)}
+	lang := x.pageLanguage()
+	var layers []mod.PageLayer
+	n := sourceMission(source)
+	if x.mod != nil {
+		if entry, ok := x.mod.entryFor(source); ok {
+			p.ID, p.Entry = x.mod.id, entry
+			if entry.Kind == mod.MissionReplace {
+				n = entry.Number
+			}
+		}
+	}
+	if n > 0 {
+		if p.Entry.Kind == "" {
+			p.Entry = mod.Mission{Kind: mod.MissionReplace, Number: n}
+		}
+		if x.archives != nil && x.archives.Containers != nil {
+			files, err := x.installKeep.pages(x.archives.Containers, n)
+			if err != nil {
+				p.Err = err
+				p.Pages = mod.ResolvePages(missionPageName)
+				return p
+			}
+			layers = append(layers, mod.PageLayer{Source: mod.PageInstall, Lang: lang, Files: files})
+		}
+	}
+	if x.mod != nil {
+		if entry, ok := x.mod.entryFor(source); ok {
+			p.ID, p.Entry = x.mod.id, entry
+			layer, err := entry.ReadPageLayer(mod.PageMod, x.mod.dir, lang)
+			if err != nil {
+				p.Err = err
+				p.Pages = mod.ResolvePages(missionPageName, layers...)
+				return p
+			}
+			layers = append(layers, layer)
+		}
+	}
+	if path, ok := mapHostPath(ui.ParseMapSource(source), x.archives); ok {
+		layer, err := mod.Mission{Map: filepath.Base(path)}.ReadPageLayer(mod.PageMap, filepath.Dir(path), lang)
+		if err != nil {
+			p.Err = err
+			p.Pages = mod.ResolvePages(missionPageName, layers...)
+			return p
+		}
+		layers = append(layers, layer)
+	}
+	p.Pages = mod.ResolvePages(missionPageName, layers...)
+	if len(p.Pages) > 0 && p.Entry.Map == "" {
+		p.Entry.Map = missionPlace(source, false).Map
+	}
+	return p
+}
+
+// mapLabelsFile is the labels file: one entry per labelled register, in
+// register order.
+type mapLabelsFile struct {
+	Variables []mapLabelEntry `json:"variables"`
+}
+
+type mapLabelEntry struct {
+	Register uint32 `json:"register"`
+	Label    string `json:"label"`
+}
+
+const (
+	maxLabelFileBytes = 64 << 10
+	maxLabelRunes     = 64
+)
+
+// labelAllowed says whether text can be a variable label: 1 to maxLabelRunes
+// characters of UTF-8 with no control character and not only spaces.
+func labelAllowed(text string) bool {
+	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > maxLabelRunes {
+		return false
+	}
+	return !strings.ContainsFunc(text, unicode.IsControl)
+}
+
+// mapLabels reads the labels file beside the map source names. No file is no
+// labels; a file that is not a labels file is an error and no labels.
+func (x *MapInspector) mapLabels(source string) (map[uint32]string, error) {
+	path, ok := mapHostPath(ui.ParseMapSource(source), x.archives)
+	if !ok {
+		return nil, nil
+	}
+	name := mod.MapLabelFile(path)
+	fi, err := os.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() || fi.Size() > maxLabelFileBytes {
+		return nil, wordErr("editor.err.labels.file", name, maxLabelFileBytes)
+	}
+	b, err := os.ReadFile(name)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMapLabels(name, b)
+}
+
+// decodeMapLabels reads the labels file name holding b.
+func decodeMapLabels(name string, b []byte) (map[uint32]string, error) {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var f mapLabelsFile
+	if err := dec.Decode(&f); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, wordErr("editor.err.labels.trailing", name)
+	}
+	out := map[uint32]string{}
+	for _, v := range f.Variables {
+		// The bound is the extended array's; liveLabels keeps the labels
+		// the map's form holds.
+		if _, twice := out[v.Register]; twice || v.Register >= scriptprofile.ExtendedVariables || !labelAllowed(v.Label) {
+			return nil, wordErr("editor.err.labels.register", name, v.Register)
+		}
+		out[v.Register] = v.Label
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// encodeMapLabels is the labels file of labels; nil when there are none.
+func encodeMapLabels(labels map[uint32]string) []byte {
+	if len(labels) == 0 {
+		return nil
+	}
+	var f mapLabelsFile
+	for r, label := range labels {
+		f.Variables = append(f.Variables, mapLabelEntry{Register: r, Label: label})
+	}
+	slices.SortFunc(f.Variables, func(a, b mapLabelEntry) int { return cmp.Compare(a.Register, b.Register) })
+	b, _ := json.MarshalIndent(f, "", "  ")
+	return append(b, '\n')
+}
+
+// labelsUnwritten is a save whose map is written and whose labels file is
+// not.
+type labelsUnwritten struct{ err error }
+
+func (e labelsUnwritten) Error() string { return e.err.Error() }
+func (e labelsUnwritten) Unwrap() error { return e.err }

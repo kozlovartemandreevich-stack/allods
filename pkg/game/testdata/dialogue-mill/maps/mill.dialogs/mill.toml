@@ -1,0 +1,42 @@
+[[node]]
+id = 1
+name = "start"
+en = "Goblins hold the old mill. Will you drive them out?"
+ru = "Гоблины заняли старую мельницу. Прогоните их?"
+
+[[reply]]
+en = "I will drive them out."
+ru = "Я прогоню их."
+next = 2
+once = true
+mark = 99
+do = [101]
+
+[[reply]]
+en = "Pay me first."
+ru = "Сначала заплатите."
+once = true
+mark = 98
+do = [102]
+
+[[reply]]
+en = "Not now."
+ru = "Не сейчас."
+
+[[reply]]
+en = "Tell me about the mill again."
+ru = "Расскажите о мельнице еще раз."
+unavailable = "disabled"
+when = [{ left = 5, right = 6, cmp = 0 }]
+
+[[node]]
+id = 2
+name = "thanks"
+en = "Thank you, the mill is ours again."
+ru = "Спасибо, мельница снова наша."
+
+[[reply]]
+en = "Share the mill's stores with the village."
+ru = "Поделитесь запасами мельницы с деревней."
+when = [{ left = 1, right = 2, cmp = 0 }, { left = 2, right = 3, cmp = 0 }, { left = 3, right = 4, cmp = 0 }, { left = 1, right = 3, cmp = 0 }, { left = 1, right = 4, cmp = 0 }, { left = 2, right = 4, cmp = 0 }, { left = 1, right = 1, cmp = 0 }, { left = 2, right = 2, cmp = 0 }, { left = 3, right = 3, cmp = 0 }]
+do = [101, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 102, 2]

@@ -1,0 +1,358 @@
+package game
+
+import (
+	"slices"
+	"time"
+
+	"againrom/pkg/mapload"
+	"againrom/pkg/sim"
+	"againrom/pkg/ui"
+)
+
+// missionShopState is a mission's Shop: the party member whose Shop structure
+// use waits for the page, and the stock the mission's visits trade with. The
+// stock is a copy of the town's current stock taken at the first visit, or the
+// stock the town would draw when the session holds none (DIV-4218).
+type missionShopState struct {
+	structure sim.StructureID
+	customer  sim.EntityID
+	waiting   bool
+	class     sim.VisitClass
+	town      int
+	stock     *Shop
+	open      bool
+	inside    []sim.EntityID
+}
+
+type worldAdmission struct {
+	w *sim.World
+	s sim.Structure
+}
+
+func (a worldAdmission) Usable() bool { return a.w.StructureUsable(a.s) }
+
+func (mw *mapWorld) observeVisits(visits []sim.BuildingVisit) {
+	if mw == nil || mw.mission == nil {
+		return
+	}
+	for _, v := range visits {
+		mw.shop.inside = append(mw.shop.inside, v.Entity)
+		if mw.managedMember(v.Entity) < 0 {
+			continue
+		}
+		mw.noteReturnCell(v.Entity)
+		if mw.view != nil {
+			mw.shop.customer, mw.shop.waiting, mw.shop.class, mw.shop.town = v.Entity, true, v.Class, v.Town
+			mw.shop.structure = v.Structure
+			mw.view.RaiseCover(ui.CoverShop)
+		}
+	}
+}
+
+func (mw *mapWorld) settleVisits() {
+	s := &mw.shop
+	if len(s.inside) == 0 {
+		return
+	}
+	coming := s.waiting && mw.view != nil && mw.view.CoverRaised(ui.CoverShop)
+	if !s.open && !coming {
+		s.waiting = false
+		for _, id := range s.inside {
+			mw.pending = append(mw.pending, sim.LeaveBuilding(id))
+		}
+		s.inside = nil
+	}
+}
+
+// observeShopUses raises the Shop page for a Shop structure use by a member
+// of the party the mission opened with.
+func (mw *mapWorld) observeShopUses(uses []sim.StructureUse) {
+	if mw == nil || mw.mission == nil || mw.view == nil {
+		return
+	}
+	for _, u := range uses {
+		if mw.managedMember(u.Entity) >= 0 {
+			mw.noteReturnCell(u.Entity)
+			mw.shop.customer, mw.shop.waiting, mw.shop.class = u.Entity, true, sim.VisitShop
+			mw.view.RaiseCover(ui.CoverShop)
+		}
+	}
+}
+
+// missionShopVisit is the Shop page shown over a mission: the town screen as
+// it stood before, the mission's world, and the customer's pack as the page
+// trades with it.
+type missionShopVisit struct {
+	building  sim.BuildingVisit
+	questText lineText
+	saved     townScreen
+	live      *mapWorld
+	hero      sim.EntityID
+	owner     uint32
+	room      string
+	rule      *visitRule
+	pack      *[]sim.ItemInstance
+	end       func()
+}
+
+type visitRule struct {
+	rooms    map[sim.VisitClass]string
+	campaign bool
+	stock    func(t *townScreen) *Shop
+	seat     func(n *CampaignSession, stock *Shop, town int, pack []sim.ItemInstance) (*[]sim.ItemInstance, func())
+	view     func(table *mapload.Table, unit sim.ItemInstance) (sim.ItemInstance, bool)
+	world    func(table *mapload.Table, unit sim.ItemInstance) sim.ItemInstance
+	table    func(s *Shop, p ShopPlace) []sim.ItemInstance
+}
+
+func (r *visitRule) viewOf(table *mapload.Table, u sim.ItemInstance) (sim.ItemInstance, bool) {
+	return r.view(table, u)
+}
+
+func (r *visitRule) worldOf(table *mapload.Table, u sim.ItemInstance) sim.ItemInstance {
+	return r.world(table, u)
+}
+
+func (r *visitRule) placeUnits(s *Shop, p ShopPlace) []sim.ItemInstance {
+	return r.table(s, p)
+}
+
+func sameItemView(_ *mapload.Table, u sim.ItemInstance) (sim.ItemInstance, bool) { return u, true }
+
+func sameItemWorld(_ *mapload.Table, u sim.ItemInstance) sim.ItemInstance { return u }
+
+func stackUnits(_ *Shop, p ShopPlace) []sim.ItemInstance {
+	var out []sim.ItemInstance
+	for n := int32(0); n < p.ShopItem.Count; n++ {
+		out = append(out, p.ShopItem.Instance())
+	}
+	return out
+}
+
+var chapterVisits = visitRule{
+	rooms:    map[sim.VisitClass]string{sim.VisitShop: "shop"},
+	campaign: true,
+	view:     sameItemView,
+	world:    sameItemWorld,
+	table:    stackUnits,
+	stock: func(t *townScreen) *Shop {
+		if t.sess.Shop != nil {
+			return cloneShopMutation(t.sess.Shop)
+		}
+		return t.sess.Town.newShop(t.switches.townInstall(t.in))
+	},
+	seat: func(n *CampaignSession, stock *Shop, _ int, pack []sim.ItemInstance) (*[]sim.ItemInstance, func()) {
+		n.Shop = stock
+		return &pack, func() {}
+	},
+}
+
+// OpenMissionShop shows the town's Shop room for the waiting customer. The
+// room runs over a session of its own: the town's state with the customer's
+// purse as its gold and the customer as its party, and the mission's stock as
+// its deal. The town is not open in it, so no offer speaks and no save is
+// admitted while the page shows.
+func (t *townScreen) OpenMissionShop() bool {
+	if t == nil || t.visit != nil || t.sess == nil || t.sess.live == nil {
+		return false
+	}
+	mw := t.sess.live
+	if t.sess.Town == nil {
+		mw.shop.waiting = false
+		return false
+	}
+	rule := &t.townShopProfile().visits
+	room := rule.rooms[mw.shop.class]
+	if room == "" || mw.world == nil || mw.mission == nil || !mw.shop.waiting ||
+		!rule.campaign && !mw.mission.buildings.visits && mw.shop.class != sim.VisitInn {
+		return false
+	}
+	mw.shop.waiting = false
+	hero := mw.shop.customer
+	k := mw.managedMember(hero)
+	e, alive := mw.world.Entity(hero)
+	items, held := mw.world.CarriedItems(hero)
+	if k < 0 || !alive || !e.Alive() || !held {
+		return false
+	}
+	if mw.shop.stock == nil {
+		if mw.shop.stock = rule.stock(t); mw.shop.stock == nil {
+			return false
+		}
+		mw.shop.stock.inputEpoch = new(byte)
+	}
+	owner := uint32(e.Owner)
+	v := &missionShopVisit{saved: *t, live: mw, hero: hero, owner: owner, room: room, rule: rule}
+	v.building = sim.BuildingVisit{Entity: hero, Structure: mw.shop.structure, Class: mw.shop.class, Town: mw.shop.town}
+	if v.building.Class == sim.VisitInn {
+		var privilege byte
+		if owner < uint32(len(mw.cheats.privilege)) {
+			privilege = mw.cheats.privilege[owner]
+		}
+		v.building.OpenInn(mw.world, privilege)
+		var src entrySource
+		if t.in.Archives != nil && t.in.Archives.Containers != nil {
+			src = t.in.Archives.Containers
+		}
+		v.questText = installText(src, questTextSource.at(), t.in.textCode())
+	}
+	n := *t.sess
+	town := *t.sess.Town
+	town.cityObjects, town.open, town.gold = nil, false, tableCampaign(t.in.Table).purse().gold(mw.world.Purse(owner))
+	n.Town = &town
+	n.Carried = mapload.CarryParty(mw.mission.party[k:k+1], mw.world, []sim.EntityID{hero})
+	n.originalCity = nil
+	var pack []sim.ItemInstance
+	for _, it := range items {
+		if u, ok := rule.viewOf(t.in.Table, it); ok {
+			pack = append(pack, u.Clone())
+		}
+	}
+	v.pack, v.end = rule.seat(&n, mw.shop.stock, mw.shop.town, pack)
+	t.visit, t.sess = v, &n
+	row := t.hostShopRow()
+	row.bag = func(*CampaignSession, int) *[]sim.ItemInstance { return v.pack }
+	row.settle = t.settleMissionDeal
+	row.wornFixed = true
+	row.host.leave = t.Back
+	t.bindShop(row)
+	t.shopMember = 0
+	if sv := t.squareView(); sv != nil {
+		sv.EnterRoom(room)
+	}
+	if t.roomName() != room {
+		t.dropMissionShop()
+		return false
+	}
+	mw.shop.open = true
+	return true
+}
+
+// MissionShopOpen reports whether the Shop page shows over a mission.
+func (t *townScreen) MissionShopOpen() bool { return t != nil && t.visit != nil }
+
+// closeMissionShop leaves the Shop room: its exit steps return the table,
+// what the visit traded is committed, and the town screen stands as it stood
+// before. The mission's pace restarts from the frame it resumes on.
+func (t *townScreen) closeMissionShop() bool {
+	v := t.visit
+	t.squareView().ExitRoom(v.room)
+	if v.building.Class != sim.VisitInn {
+		t.commitMissionDeal(v)
+	}
+	t.dropMissionShop()
+	v.live.last = time.Time{}
+	return true
+}
+
+// dropMissionShop restores the town screen the visit stood over.
+func (t *townScreen) dropMissionShop() {
+	v := t.visit
+	if v == nil {
+		return
+	}
+	if t.row.dealOf != nil {
+		v.live.shop.stock = t.deal()
+	}
+	v.live.shop.open = false
+	if v.end != nil {
+		v.end()
+	}
+	t.destroyRoomAudio()
+	*t = v.saved
+	t.roomAudio, t.audioRoom = nil, ""
+}
+
+// settleMissionDeal runs one Shop gesture and commits what it changed to the
+// mission's world. A deal the world refuses leaves the page as it stood.
+func (t *townScreen) settleMissionDeal(act func() ui.TownAction) ui.TownAction {
+	v := t.visit
+	shop, bag, gold := cloneShopMutation(t.deal()), cloneItemInstances(*v.pack), t.sess.Town.gold
+	a := act()
+	if t.visit != v {
+		return a
+	}
+	if !t.commitMissionDeal(v) {
+		*t.deal(), *v.pack, t.sess.Town.gold = *shop, bag, gold
+		v.live.shop.stock = t.deal()
+		return ui.TownAction{}
+	}
+	return a
+}
+
+// commitMissionDeal makes the customer's pack and purse in the world what the
+// page holds for him: his pack and his places on the table. It is one
+// TradeCarried call, or none when nothing changed.
+func (t *townScreen) commitMissionDeal(v *missionShopVisit) bool {
+	mw := v.live
+	deal := t.deal()
+	mw.shop.stock = deal
+	held := cloneItemInstances(*v.pack)
+	for _, p := range deal.Table() {
+		if p.Mine {
+			held = append(held, v.rule.placeUnits(deal, p)...)
+		}
+	}
+	stacks, ok := mw.world.CarriedStacks(v.hero)
+	if !ok {
+		return false
+	}
+	sold, bought := shopDealDiff(stacks, held, v.rule, t.in.Table)
+	purse, _ := tableCampaign(t.in.Table).purse().word(t.sess.Town.gold)
+	if len(sold) == 0 && len(bought) == 0 && purse == mw.world.Purse(v.owner) {
+		return true
+	}
+	if !mw.world.TradeCarried(v.hero, sold, bought, purse) {
+		return false
+	}
+	*v.pack = slices.DeleteFunc(*v.pack, func(u sim.ItemInstance) bool {
+		_, shown := v.rule.viewOf(t.in.Table, v.rule.worldOf(t.in.Table, u))
+		return !shown
+	})
+	mw.refreshPack()
+	mw.push()
+	mw.mission.buildings.dealt(mw)
+	return true
+}
+
+// shopDealDiff matches the world's pack, unit by unit, against the units the
+// page holds. An unmatched world unit is sold, named by its stack's index; an
+// unmatched held unit is bought. A unit matches by every field the pack
+// merges on but its saved object and its price, which the page's table does
+// not keep.
+func shopDealDiff(stacks []sim.ItemStack, held []sim.ItemInstance, rule *visitRule, table *mapload.Table) (sold []int, bought []sim.ItemStack) {
+	used := make([]bool, len(held))
+	for e, s := range stacks {
+		unit, shown := rule.viewOf(table, s.Instance())
+		if !shown {
+			continue
+		}
+		for range s.Count {
+			j := 0
+			for j < len(held) && (used[j] || !sim.SameUnit(unit, held[j], sim.UnitDeal)) {
+				j++
+			}
+			if j == len(held) {
+				sold = append(sold, e)
+				continue
+			}
+			used[j] = true
+		}
+	}
+	for j, h := range held {
+		if !used[j] {
+			h = rule.worldOf(table, h)
+			h.ObjectID = 0
+			bought = append(bought, sim.StackItem(h, 1))
+		}
+	}
+	return sold, bought
+}
+
+func cloneItemInstances(items []sim.ItemInstance) []sim.ItemInstance {
+	out := make([]sim.ItemInstance, len(items))
+	for i, item := range items {
+		out[i] = item.Clone()
+	}
+	return out
+}

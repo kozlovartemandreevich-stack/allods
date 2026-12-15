@@ -1,0 +1,227 @@
+package ui
+
+import (
+	"fmt"
+	"image"
+	"strconv"
+	"strings"
+)
+
+// The Forest mode of the object brush scatters the kinds ticked in the
+// picture grid over the cells the brush covers, at the chosen density: a
+// left stroke plants on open cells, a right stroke thins the ticked kinds.
+// The host decides which cells are open; one stroke is one edit.
+
+// BrushForest is the forest form of an object stroke: the ticked class codes,
+// the share of covered cells a stroke acts on, in per cent, and Thin for a
+// stroke that removes the ticked kinds instead of planting them.
+type BrushForest struct {
+	Kinds []int
+	Share int
+	Thin  bool
+}
+
+// InspectionBrushIcons is the optional seam of a host that has a picture of
+// each object class for the forest grid.
+type InspectionBrushIcons interface {
+	BrushObjectIcon(code int) *image.RGBA
+}
+
+// forestShares are the density presets in per cent: sparse, medium, dense
+// and solid. The default is medium.
+var forestShares = [4]int{10, 25, 50, 100}
+
+// forestState is the Forest mode's settings, kept for the session: whether
+// it is on, the ticked class codes, the typed or preset share (0 is the
+// default), the grid's first shown row, the pictures read so far, and the
+// stroke in progress being a thinning one.
+type forestState struct {
+	on    bool
+	trees bool // the window is the Trees palette's: its One kind mode lists tree classes
+	ticks map[int]bool
+	share int
+	top   int
+	icons map[int]*image.RGBA
+	thin  bool
+	right bool // the right button was held at the last pointer event
+}
+
+// forestOn reports whether the object brush is in its Forest mode.
+func (e *MapEditor) forestOn() bool {
+	return e.brush.mode == brushObjects && e.brush.forest.on
+}
+
+func (e *MapEditor) brushErases() bool {
+	return e.forestOn() || e.brush.mode == brushBridge
+}
+
+// forestShare is the share a forest stroke takes.
+func (e *MapEditor) forestShare() int {
+	if s := e.brush.forest.share; s >= 1 && s <= 100 {
+		return s
+	}
+	return forestShares[1]
+}
+
+// forestKinds are the forest grid's classes: every offered class of the
+// Trees palette, in the list's order. A host that has pictures offers only
+// the classes whose picture shows something.
+func (e *MapEditor) forestKinds() []BrushObject {
+	h := e.brushHost()
+	if h == nil {
+		return nil
+	}
+	var out []BrushObject
+	for _, o := range h.BrushObjects() {
+		if o.tree() && e.forestHasArt(o.Code) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// forestHasArt reports whether class code may stand in the grid: always for a
+// host without pictures, else only when its picture has a visible pixel.
+func (e *MapEditor) forestHasArt(code int) bool {
+	if _, ok := Seam[InspectionBrushIcons](e.brushHost()); !ok {
+		return true
+	}
+	pic := e.forestIcon(code)
+	if pic == nil || pic.Bounds().Empty() {
+		return false
+	}
+	for i := 3; i < len(pic.Pix); i += 4 {
+		if pic.Pix[i] != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// forestTicked are the ticked class codes in the list's order.
+func (e *MapEditor) forestTicked() []int {
+	var out []int
+	for _, o := range e.forestKinds() {
+		if e.brush.forest.ticks[o.Code] {
+			out = append(out, o.Code)
+		}
+	}
+	return out
+}
+
+// forestTick switches the tick of class code.
+func (e *MapEditor) forestTick(code int) {
+	if e.brush.forest.ticks == nil {
+		e.brush.forest.ticks = map[int]bool{}
+	}
+	e.brush.forest.ticks[code] = !e.brush.forest.ticks[code]
+	if !e.brush.forest.ticks[code] {
+		delete(e.brush.forest.ticks, code)
+	}
+	e.message = ""
+}
+
+// forestIcon is the host's picture of class code, read once.
+func (e *MapEditor) forestIcon(code int) *image.RGBA {
+	if pic, ok := e.brush.forest.icons[code]; ok {
+		return pic
+	}
+	h, ok := Seam[InspectionBrushIcons](e.brushHost())
+	if !ok {
+		return nil
+	}
+	if e.brush.forest.icons == nil {
+		e.brush.forest.icons = map[int]*image.RGBA{}
+	}
+	pic := h.BrushObjectIcon(code)
+	e.brush.forest.icons[code] = pic
+	return pic
+}
+
+// forestGridSpec is the forest grid as data: one cell per class, ticked
+// where the class is in the mix, its cells as large as the Structures and
+// Objects grids'.
+func (e *MapEditor) forestGridSpec() (*popupGrid, bool) {
+	if !e.forestOn() {
+		return nil, false
+	}
+	kinds := e.forestKinds()
+	if len(kinds) == 0 {
+		return nil, false
+	}
+	g := placeGridShell(KindStructure, e.brush.forest.top)
+	for _, o := range kinds {
+		g.Cells = append(g.Cells, popupGridCell{Icon: e.forestIcon(o.Code), Ticked: e.brush.forest.ticks[o.Code], Tip: e.objectWord(o)})
+	}
+	return g, true
+}
+
+// forestGridPress is a press on forest grid cell n: it ticks or unticks the
+// class.
+func (e *MapEditor) forestGridPress(n int) {
+	if kinds := e.forestKinds(); n >= 0 && n < len(kinds) {
+		e.forestTick(kinds[n].Code)
+	}
+}
+
+// forestPresetWord is the word of density preset i.
+func (e *MapEditor) forestPresetWord(i int) string {
+	switch i {
+	case 0:
+		return e.word("editor.brush.density.sparse")
+	case 1:
+		return e.word("editor.brush.density.medium")
+	case 2:
+		return e.word("editor.brush.density.dense")
+	}
+	return e.word("editor.brush.density.solid")
+}
+
+// forestDensityButton is a press on button k of the density row: a preset,
+// or past them the button that asks for a typed per cent.
+func (e *MapEditor) forestDensityButton(k int) {
+	if k >= 0 && k < len(forestShares) {
+		e.brush.forest.share = forestShares[k]
+		return
+	}
+	e.openPrompt(editorPrompt{kind: promptForestShare, path: strconv.Itoa(e.forestShare())})
+}
+
+// forestWindow gives the Forest mode's window its state: the count of the
+// ticked kinds as its note, and the button that unticks every kind at once,
+// off while none is ticked.
+func (e *MapEditor) forestWindow(s *popupSpec) {
+	ticked := len(e.forestTicked())
+	e.addNote(s, NoteInfo, e.noteHead(NoteInfo), fmt.Sprintf(e.word("editor.brush.forest.count"), ticked), 0)
+	s.Buttons, s.Disabled = append(s.Buttons, e.word("editor.brush.forest.clear")), append(s.Disabled, ticked == 0)
+}
+
+// forestClear unticks every kind in the grid.
+func (e *MapEditor) forestClear() {
+	e.brush.forest.ticks, e.message = nil, ""
+}
+
+// setForestShare takes the typed per cent; anything but a whole number from
+// 1 to 100 leaves the share as it was and says why.
+func (e *MapEditor) setForestShare(text string) {
+	n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(text), "%"))
+	if err != nil || n < 1 || n > 100 {
+		e.leave(leavePrompt)
+		e.message = fmt.Sprintf(e.plainWord("editor.brush.share.bad"), strings.TrimSpace(text))
+		return
+	}
+	e.brush.forest.share = n
+	e.leave(leavePrompt)
+	e.message = ""
+}
+
+// forestStroke is the stroke's forest settings, or false with the reason in
+// the message when no kind is ticked.
+func (e *MapEditor) forestStroke(thin bool) (BrushForest, bool) {
+	kinds := e.forestTicked()
+	if len(kinds) == 0 {
+		e.message = e.plainWord("editor.brush.forest.none")
+		return BrushForest{}, false
+	}
+	return BrushForest{Kinds: kinds, Share: e.forestShare(), Thin: thin}, true
+}

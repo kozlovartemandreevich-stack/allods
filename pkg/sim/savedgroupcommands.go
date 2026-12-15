@@ -1,0 +1,520 @@
+package sim
+
+import (
+	"encoding/binary"
+	"fmt"
+	"slices"
+
+	"againrom/pkg/scriptprofile"
+)
+
+// resolveSavedGroups answers the one saved Group a script selector names: of
+// the Groups carrying it, the last in the Player-then-Group walk. The
+// original's id-only map keeps the last Group inserted (AI-366) and LOAD
+// rebuilds the lists in file order (SAV-1337), so after LOAD the later carrier
+// wins whether it belongs to a later Player or to the same one (SAV-1338); the
+// earlier is unreachable by selector. The walk order here is the order the
+// document stores its Players and Groups in. A selector no Group carries names
+// no Group: a count reads zero and a command changes nothing.
+func (w *World) resolveSavedGroups(selector uint32) ([]*SavedGroup, error) {
+	if selector == scriptprofile.PartyHeroesGroup {
+		return w.transientGroup(selector, w.liveOf(SelfSlot, func(id EntityID) bool { return slices.Contains(w.mainHeroes, id) })), nil
+	}
+	if player, ok := w.game.scriptLimits().PlayerGroupOf(selector); ok {
+		return w.transientGroup(selector, w.liveOf(player, nil)), nil
+	}
+	i := NamedGroup(len(w.savedGroups.Groups), func(i int) (int, bool) {
+		g := &w.savedGroups.Groups[i]
+		if g.Selector != selector {
+			return 0, false
+		}
+		return w.savedWalkRank(g, i), true
+	})
+	if i < 0 {
+		return nil, nil
+	}
+	found := &w.savedGroups.Groups[i]
+	if _, ok := w.savedLiving(found); !ok {
+		return nil, fmt.Errorf("saved Group selector %d has unmaterialized members", selector)
+	}
+	return []*SavedGroup{found}, nil
+}
+
+// NamedGroup is the index, of n Groups in the Player-then-Group walk, of the
+// one a script's group number names, -1 for none: the binder keeps the last
+// insert per number (AI-366), so the walk's last carrier wins. at gives the
+// i-th Group's walk rank and whether it carries the number.
+func NamedGroup(n int, at func(i int) (rank int, carries bool)) int {
+	found, best := -1, 0
+	for i := 0; i < n; i++ {
+		if r, ok := at(i); ok && (found < 0 || r > best) {
+			found, best = i, r
+		}
+	}
+	return found
+}
+
+// SetMainHeroes names the entities the Main Heroes value resolves to: the
+// party's permanent members, mercenaries left out. The session sets it from
+// the party at mission entry, at LOAD and when a hero joins.
+func (w *World) SetMainHeroes(ids []EntityID) { w.mainHeroes = slices.Clone(ids) }
+
+// liveOf is the ascending ids of the live actors the owner holds: of those in
+// only when only is set, else all of them, mercenaries included.
+func (w *World) liveOf(owner uint32, only func(EntityID) bool) []EntityID {
+	var out []EntityID
+	for i := range w.entities {
+		e := &w.entities[i]
+		if e.Owner != owner || !e.Alive() || only != nil && !only(e.ID) {
+			continue
+		}
+		out = insertAscending(out, e.ID)
+	}
+	return out
+}
+
+// transientGroup holds ids as one Group that no registry stores, for a
+// selector the script gives a meaning beyond the authored groups (Main Heroes,
+// a Player's group), for a count or a setter that stores nothing. It takes the formation owner of its first member's own
+// Group so a move distributes as that Group's would; the words a setter writes
+// into it are not kept, and no member belongs to it afterwards. No member
+// names no Group.
+func (w *World) transientGroup(selector uint32, ids []EntityID) []*SavedGroup {
+	if len(ids) == 0 {
+		return nil
+	}
+	g := &SavedGroup{Selector: selector, Authored: true}
+	if own := w.savedGroupFor(ids[0]); own != nil {
+		g.ContainerID, g.OwnerID, g.Reference, g.Owner = own.ContainerID, own.OwnerID, own.Reference, own.Owner
+	}
+	for _, id := range ids {
+		g.Members = append(g.Members, SavedGroupMember{Entity: id, Bound: true})
+	}
+	return []*SavedGroup{g}
+}
+
+// savedWalkRank orders saved Groups as the original's list walk visits them:
+// by the position of the containing Player when the document names Players,
+// then by the Group's position in the document.
+func (w *World) savedWalkRank(g *SavedGroup, index int) int {
+	if w.savedGroups.PlayersPresent {
+		for k, p := range w.savedGroups.Players {
+			if p.ID == g.ContainerID {
+				return (k+1)*(len(w.savedGroups.Groups)+1) + index
+			}
+		}
+	}
+	return index
+}
+
+// A refused current count cannot let a stale register fire a trigger. The
+// refusal does not modify either its register or any dependent trigger latch.
+func (w *World) savedTriggerBlocked(t ScriptTrigger) bool {
+	if w.script == nil {
+		return false
+	}
+	for _, c := range w.script.checks {
+		if c.Op != ScriptCheckGroupCount || !c.HasGroup {
+			continue
+		}
+		if _, err := w.resolveSavedGroups(c.Group); err == nil {
+			continue
+		}
+		for _, p := range t.conditions() {
+			if p.Used && (p.Left == c.Register || p.Right == c.Register) {
+				return true
+			}
+		}
+	}
+	for _, index := range t.actions() {
+		if index < 0 || int(index) >= len(w.script.instants) {
+			continue
+		}
+		in := w.script.instants[index]
+		if !in.HasGroup {
+			continue
+		}
+		// A sub-command outside opcode 6's ten cases returns without acting
+		// (TRIG-GROUP-005); it does not block its trigger.
+		if _, err := w.resolveSavedGroups(in.Group); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *World) ensureSavedOrder(i int) *SavedActorOrder {
+	if o := w.savedOrder(w.entities[i].ID); o != nil {
+		return o
+	}
+	o := SavedActorOrder{Entity: w.entities[i].ID, Authored: true}
+	n := w.entities[i].attackNotice
+	binary.LittleEndian.PutUint16(o.Raw[0x58:], n.Cell)
+	o.Raw[0x5a] = n.Scans
+	w.entities[i].attackNotice = attackNotice{}
+	w.savedGroups.Orders = append(w.savedGroups.Orders, o)
+	return &w.savedGroups.Orders[len(w.savedGroups.Orders)-1]
+}
+
+// A tactical setter changes the actor after constructing its order-none
+// Group. Keep that current native order in the SAV dispatcher too; retained
+// source keys never become native escort identities. Action progress remains
+// owned by the entity and is not cancelled by this synchronization.
+func (w *World) syncSavedActorCommand(i int) *SavedActorOrder {
+	e := w.entities[i]
+	o := w.ensureSavedOrder(i)
+	o.State, o.Patrol = uint32(e.ActorState), nil
+	o.authorNative()
+	o.Raw[0x70] = e.EscortRange
+	return o
+}
+
+// New player-command Groups follow this build's explicit native authoring
+// policy. They do not pretend to reconstruct unnamed original ctor fields.
+func (w *World) commandSavedGroup(members []int, order uint8, ordered cell) {
+	for _, i := range members {
+		w.noteActorMotionOrder(w.entities[i].ID)
+	}
+	// An actor no Player owns joins no command Group; the order still ends
+	// its patrol or escort, as for every member.
+	members = slices.DeleteFunc(slices.Clone(members), func(i int) bool {
+		if w.entities[i].Owner != 0 {
+			return false
+		}
+		w.entities[i].CommandGroup = 0
+		w.entities[i].clearPatrol()
+		w.clearEscort(i)
+		w.syncSavedOrderState(i)
+		return true
+	})
+	w.newSavedCommandGroup(members, order, ordered, true, w.savedCommandContainer(members), true)
+}
+
+// commandMainHeroes moves the live main heroes into one new command Group, as
+// the player's own order to selected units does, and answers its selector. The
+// heroes leave the Groups they stood in. It answers false when no hero lives
+// or the Group cannot be made.
+func (w *World) commandMainHeroes() (uint32, bool) {
+	var members []int
+	for _, id := range w.liveOf(SelfSlot, func(id EntityID) bool { return slices.Contains(w.mainHeroes, id) }) {
+		members = append(members, indexOfEntity(w.entities, id))
+	}
+	if len(members) == 0 || !w.newSavedCommandGroup(members, orderNone, cell{}, true, w.savedCommandContainer(members), true) {
+		return 0, false
+	}
+	g := w.savedGroupFor(w.entities[members[0]].ID)
+	if g == nil {
+		return 0, false
+	}
+	return g.Selector, true
+}
+
+// allocSavedGroup is the one allocator of a new registry group's identity: the
+// next id above the high-water mark and every listed id, the container, and the
+// owner under saved formations. It refuses, changing nothing, when the id space
+// is exhausted (unreachable in play). clearEmpty first drops the container's
+// first empty Group, as a command Group does.
+func (w *World) allocSavedGroup(g *SavedGroup, container uint32, clearEmpty bool) bool {
+	high := max(w.savedGroups.HighWater, maxSavedGroupID(w.savedGroups.Groups))
+	if high == ^uint32(0) {
+		return false
+	}
+	if clearEmpty {
+		w.removeFirstEmptySavedGroup(container)
+	}
+	g.ID = high + 1
+	w.savedGroups.HighWater = g.ID
+	g.ContainerID = container
+	if w.hasSavedFormations() {
+		g.OwnerID = container
+	}
+	return true
+}
+
+func (w *World) newSavedCommandGroup(members []int, order uint8, ordered cell, resetOrder bool, container uint32, cleanup bool) bool {
+	if len(members) == 0 {
+		return false
+	}
+	selector := w.freeSavedSelector()
+	if selector == 0 {
+		return false
+	}
+	g := SavedGroup{Selector: selector, Authored: true}
+	if !w.allocSavedGroup(&g, container, cleanup) {
+		return false
+	}
+	setGroupWords(w, &g, members, commandIssueRow(order), groupValues{order: order, active: 1, commanded: ordered})
+	for _, i := range members {
+		e := &w.entities[i]
+		w.detachSavedMember(e.ID)
+		g.Members = append(g.Members, SavedGroupMember{Archive: e.SourceBinding.ArchiveIndex, Entity: e.ID, Bound: true})
+		g.Owner = SavedGroupReference{Class: 1, Owner: e.Owner}
+		e.CommandGroup = selector
+		if resetOrder {
+			w.resetCommandOrder(i, order, ordered)
+		}
+	}
+	w.appendSavedCommandGroup(g)
+	w.syncSourceGroupSelectors()
+	return true
+}
+
+// resetCommandOrder is what a new command Group does to each member's own
+// order: the patrol and the escort end, the state follows the order, and the
+// saved order starts from the member's cell and the ordered cell.
+func (w *World) resetCommandOrder(i int, order uint8, ordered cell) {
+	e := &w.entities[i]
+	e.clearPatrol()
+	w.clearEscort(i)
+	if order == orderStandGround || e.ActorState == actorStateSupport {
+		// The Stand Ground setter stores state 0xc for every member (AI-351);
+		// a new command Group ends L's order the same way (DIV-4895).
+		e.ActorState = actorStateAcquire
+	}
+	o := w.ensureSavedOrder(i)
+	o.State, o.Patrol = uint32(e.ActorState), nil
+	o.authorNative()
+	binary.LittleEndian.PutUint32(o.Raw[0x50:], 0)
+	binary.LittleEndian.PutUint16(o.Raw[:], uint16(e.X)|uint16(e.Y)<<8)
+	binary.LittleEndian.PutUint16(o.Raw[10:], uint16(ordered.x)|uint16(ordered.y)<<8)
+}
+
+// syncSourceGroupSelectors keeps each inline-Group actor's retained selector
+// where LOAD reads it back: the selector of the Group now holding the source
+// Group's identity, else the binding of the Group the actor stands in. A
+// command moves actors between Groups and may delete an emptied one, which
+// changes both.
+func (w *World) syncSourceGroupSelectors() {
+	gone := map[uint32]bool{}
+	for i := range w.entities {
+		e := &w.entities[i]
+		if e.SourceBinding.GroupIndex == 0 {
+			continue
+		}
+		var held *SavedGroup
+		for at := range w.savedGroups.Groups {
+			if w.savedGroups.Groups[at].ID == e.SourceBinding.GroupIndex {
+				held = &w.savedGroups.Groups[at]
+				break
+			}
+		}
+		if held == nil {
+			gone[e.SourceBinding.GroupIndex] = true
+			continue
+		}
+		e.SourceBinding.GroupSelector = held.Selector
+	}
+	// A deleted source Group rebinds as SAVE's prune of an empty one does.
+	w.rebindDroppedSourceGroups(gone)
+}
+
+func (w *World) handOverSaved(i int, player uint32) {
+	// PARTY-JOIN-025 constructs directly in the destination Player; it does
+	// not call the ordinary command wrapper's first-rejected cleanup.
+	if !w.newSavedCommandGroup([]int{i}, orderStandGround, cell{}, false, w.uniqueSavedPlayerSlot(player), false) {
+		return
+	}
+	w.entities[i].Owner = player
+	w.inheritAutoHealing(i)
+	w.savedGroupFor(w.entities[i].ID).Owner = SavedGroupReference{Class: 1, Owner: player}
+	w.standScriptedUnit(i, actorStateAcquire, keepOrderDestination)
+}
+
+func (w *World) freeSavedSelector() uint32 {
+	for id := w.commandFloor(); id != 0; id++ {
+		taken := false
+		for _, g := range w.savedGroups.Groups {
+			if g.Selector == id {
+				taken = true
+				break
+			}
+		}
+		if !taken {
+			return id
+		}
+	}
+	return 0
+}
+
+// savedMoveGroup reports whether id stands in a saved group whose order is
+// Move. AI-CMD-054's attack order writes the group order to zero; left at
+// Move, the group's arrival arm would end the attack on arrival.
+func (w *World) savedMoveGroup(id EntityID) bool {
+	g := w.savedGroupFor(id)
+	return g != nil && g.AI[0x20] == orderMove
+}
+
+func (w *World) syncSavedDestination(i int) {
+	e := w.entities[i]
+	o := w.ensureSavedOrder(i)
+	if e.HasTarget {
+		binary.LittleEndian.PutUint16(o.Raw[10:], uint16(e.TargetX)|uint16(e.TargetY)<<8)
+		o.Raw[8] = 1
+	}
+	binary.LittleEndian.PutUint32(o.Raw[0x50:], 0)
+	if g := w.savedGroupFor(e.ID); g != nil && g.Authored && g.AI[0x44] == 0 && e.GroupSpeed != 0 {
+		setGroupWords(w, g, nil, rowSpeed, groupValues{speed: e.GroupSpeed})
+	}
+}
+
+// settleSavedDestination moves a registry order's destination from the cell
+// the order named to the cell the far search settled on, so the Group
+// dispatch does not re-issue the cell the order takes over from.
+func (w *World) settleSavedDestination(id EntityID, from, to cell) {
+	if from == to {
+		return
+	}
+	if o := w.savedOrder(id); o != nil && int32(o.Raw[10]) == from.x && int32(o.Raw[11]) == from.y {
+		binary.LittleEndian.PutUint16(o.Raw[10:], uint16(to.x)|uint16(to.y)<<8)
+	}
+}
+
+func (w *World) syncSavedPost(i int) {
+	e := w.entities[i]
+	o := w.ensureSavedOrder(i)
+	binary.LittleEndian.PutUint16(o.Raw[:], uint16(e.PostX)|uint16(e.PostY)<<8)
+}
+
+func (w *World) setSavedPatrol(members []int, point cell) {
+	x, y := w.bounds.clamp(point.x, point.y, mapCells)
+	for _, i := range members {
+		w.clearOrder(i)
+		e := &w.entities[i]
+		w.retainCycleForState(i)
+		e.clearPatrol()
+		w.clearEscort(i)
+		e.clearGroupSpeed()
+		e.ActorState = actorStatePatrol
+		e.PatrolHeadX, e.PatrolHeadY, e.PatrolTailX, e.PatrolTailY = e.X, e.Y, x, y
+		e.PatrolLeg = patrolLegTail
+		w.latchPost(i)
+		o := w.ensureSavedOrder(i)
+		o.State = 0xa
+		o.authorNative()
+		patrolOrderFields(o, *e, true)
+		o.Raw[8] = 0
+	}
+}
+
+func (w *World) cmdSavedGroupOrder(in ScriptInstant) {
+	if !in.HasGroup {
+		return
+	}
+	groups, err := w.resolveSavedGroups(in.Group)
+	if err != nil {
+		return
+	}
+	order := in.Args[0]
+	if order == subCommandDefend || order == subCommandFollow || order == subCommandAttack {
+		if !in.HasUnit || indexOfEntity(w.entities, in.Unit) < 0 {
+			return
+		}
+		if order == subCommandAttack && !w.entities[indexOfEntity(w.entities, in.Unit)].OrdinaryTargetable() {
+			return
+		}
+		if order == subCommandDefend {
+			w.cmdGroupEscort(in, actorStateDefend)
+		} else if order == subCommandFollow {
+			w.cmdGroupEscort(in, actorStateFollow)
+		} else {
+			w.cmdGroupAttack(in)
+		}
+		for _, g := range groups {
+			members, _ := w.savedLiving(g)
+			for _, i := range members {
+				e := w.entities[i]
+				o := w.ensureSavedOrder(i)
+				o.authorNative()
+				o.State = uint32(e.ActorState)
+				o.Patrol = nil
+				o.Raw[8] = 0
+				o.Raw[0x70] = e.EscortRange
+				if order == subCommandAttack && e.HasAttackTarget {
+					o.Raw[0x14] = uint8(e.Reach)
+				}
+				binary.LittleEndian.PutUint16(o.Raw[:], uint16(e.PostX)|uint16(e.PostY)<<8)
+			}
+		}
+		return
+	}
+	for _, g := range groups {
+		members, _ := w.savedLiving(g)
+		point := cell{x: in.Args[1], y: in.Args[2]}
+		switch order {
+		case 1, 3, subCommandDwell:
+			if !w.game.groupRoute.runsGroupOrder(order) {
+				break
+			}
+			row, v := rowOrder, groupValues{order: uint8(order)}
+			if order == 1 || order == subCommandDwell {
+				row, v = rowScriptGuard, groupValues{order: scriptGuardProgramme(order), guardRange: uint8(in.Args[1])}
+			}
+			setGroupWords(w, g, members, row, v)
+			for _, i := range members {
+				w.latchPost(i)
+				w.syncSavedPost(i)
+			}
+			if order == 3 {
+				w.standScriptedMembers(members, scriptStand)
+			} else if w.game.groupRoute.resetsGuardMembers {
+				w.standScriptedMembers(members, scriptDwell)
+			}
+		case 2, 4, 5:
+			x, y := w.bounds.clamp(point.x, point.y, mapCells)
+			setGroupWords(w, g, members, rowOrderToCell, groupValues{order: uint8(order), commanded: cell{x, y}})
+			if order == 4 || order == 5 {
+				// The move setter writes every member's destination; a member
+				// Stone holds walks once it thaws.
+				on := w.savedOnMap(g)
+				w.walkAtStateOne(on)
+				w.issueSavedGroupDestination(g, on, cell{x, y})
+			}
+		case subCommandPatrol:
+			setGroupWords(w, g, members, rowOrder, groupValues{order: orderNone})
+			w.setSavedPatrol(members, point)
+		}
+	}
+}
+
+// walkAtStateOne is the Move and Swarm 2 setters' command state (AI-648):
+// each member walks at state 1, so a member a refusal stood down walks at
+// state 1 again.
+func (w *World) walkAtStateOne(members []int) {
+	for _, i := range members {
+		if o := w.savedOrder(w.entities[i].ID); o != nil {
+			o.stoodDown = false
+		}
+	}
+}
+
+// savedOnMap is the Group's living members on the map, Stone-held or not.
+func (w *World) savedOnMap(g *SavedGroup) []int {
+	var out []int
+	for _, m := range g.Members {
+		if i := indexOfEntity(w.entities, m.Entity); m.Bound && i >= 0 && w.entities[i].Alive() && !w.entities[i].OffMap {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func (w *World) stopSavedGroupMembers(group uint32) []int {
+	groups, err := w.resolveSavedGroups(group)
+	if err != nil {
+		return nil
+	}
+	var stopped []int
+	for _, g := range groups {
+		members, _ := w.savedLiving(g)
+		setGroupWords(w, g, members, rowOrder, groupValues{order: orderNone})
+		for _, i := range members {
+			w.clearOrder(i)
+			w.retainCycleForState(i)
+			w.entities[i].clearGroupSpeed()
+			w.entities[i].clearPatrol()
+			w.clearEscort(i)
+			stopped = append(stopped, i)
+		}
+	}
+	return stopped
+}

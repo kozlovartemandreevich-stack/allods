@@ -1,0 +1,256 @@
+package sim
+
+import (
+	"encoding/binary"
+	"fmt"
+)
+
+func (w *World) CheatGod(id EntityID) bool {
+	i := indexOfEntity(w.entities, id)
+	if i < 0 {
+		return false
+	}
+	n := w.sourceMutationCopy(i)
+	e := &n.entities[i]
+	if e.ActorLoad.Source.Class != 0 {
+		s := e.SourceNow()
+		for j := 0; j < 6; j++ {
+			binary.LittleEndian.PutUint16(s.Modifier[46+2*j:], 100)
+			s.Modifier[58+j] = 100
+		}
+		if s.Class == 2 {
+			if n.sourceDerive == nil {
+				return false
+			}
+			derived, err := n.sourceDerive(s, e.ActorLoad.Accumulator, n.rules)
+			if err != nil {
+				return false
+			}
+			n.finishSourceDerive(i, derived)
+		} else {
+			e.ActorLoad.Source = s
+			if !n.deriveSource(i) {
+				return false
+			}
+		}
+	} else {
+		e.NativeBasis.ModifierPresent, e.NativeBasis.DefencePresent = true, true
+		slots := 6
+		if e.Humanoid {
+			slots = 1
+		}
+		for j := 0; j < 6; j++ {
+			at := 46 + 2*j
+			binary.LittleEndian.PutUint16(e.NativeBasis.Modifier[at:], 100)
+			e.NativeBasis.ModifierKnown |= uint64(3)<<at | uint64(1)<<(58+j)
+			e.NativeBasis.Modifier[58+j] = 100
+			if j < slots {
+				binary.LittleEndian.PutUint16(e.NativeBasis.Defence[4+2*j:], 100)
+				e.NativeBasis.Defence[16+j] = 100
+				e.NativeBasis.DefenceKnown |= uint32(3)<<(4+2*j) | uint32(1)<<(16+j)
+			}
+		}
+		if !e.Humanoid {
+			e.Protection = [5]int32{100, 100, 100, 100, 100}
+			e.Resistance = [5]uint8{100, 100, 100, 100, 100}
+		}
+	}
+	*w = n
+	return true
+}
+
+func (w *World) CheatSpell(id EntityID, spell uint16) bool {
+	i := indexOfEntity(w.entities, id)
+	if i < 0 || spell == 0 || spell >= 32 {
+		return false
+	}
+	if _, ok := w.findSpell(uint32(spell)); !ok {
+		return false
+	}
+	LearnBookSpell(&w.entities[i], spell, w.spells)
+	w.refreshSavedBookRoots(i)
+	return knowsSpell(w.entities[i], uint32(spell))
+}
+
+func (w *World) CheatKillPlayer(owner uint32) int {
+	killed := 0
+	for i := range w.entities {
+		if w.entities[i].Owner == owner {
+			w.setUnitProperty(i, propertyHealth, -50)
+			killed++
+		}
+	}
+	return killed
+}
+
+// cheatPickupEach refuses before any transfer when the hero is absent or the
+// holdings would exceed the bounded item and effect values, then hands every
+// ground sack, first to last, to take: CheatPickupAll's pickup of one sack by
+// the hero (MENU-108). A take that leaves the sack stops the command.
+func (w *World) cheatPickupEach(hero EntityID, take func(Sack) error) error {
+	if indexOfEntity(w.entities, hero) < 0 {
+		return fmt.Errorf("sim: cheat pickup names absent entity %d", hero)
+	}
+	if !w.cheatHoldingCapacity(nil, nil, true) {
+		return fmt.Errorf("sim: cheat pickup holdings exceed bounded item/effect values")
+	}
+	for len(w.sacks) != 0 {
+		sack := publicSack(w.sacks[0])
+		if err := take(sack); err != nil {
+			return err
+		}
+		if len(w.sacks) != 0 && w.sacks[0].X == sack.X && w.sacks[0].Y == sack.Y {
+			return fmt.Errorf("sim: cheat pickup left the sack at (%d,%d)", sack.X, sack.Y)
+		}
+	}
+	return nil
+}
+
+func (w *World) CheatAddGold(owner, count uint32) bool {
+	return w.creditMoney(owner, count)
+}
+
+func (w *World) creditMoney(owner, count uint32) bool {
+	if owner >= w.players() {
+		return false
+	}
+	w.purses[owner] += count
+	return true
+}
+
+func (w *World) CheatAddItem(hero EntityID, stack ItemStack) bool {
+	i := indexOfEntity(w.entities, hero)
+	if i < 0 || stack.ObjectID != 0 || stack.Code == 0 || stack.Count == 0 || stack.Count > 65535 || len(stack.Effects) > 4096 || !w.hasActorContainer(i) || !w.sourceMutationReady(i) || !w.cheatHoldingCapacity([]ItemStack{stack}, nil, false) || stack.Instance().ValidateWeight() != nil {
+		return false
+	}
+	n := w.sourceMutationCopy(i)
+	before := n.beginLoadMutation(i)
+	if !n.addCarried(i, stack) || !n.finishLoadMutation(i, before) || !n.savedMutationValid() {
+		return false
+	}
+	n.publishActorItems(i, SelfSlot, false)
+	*w = n
+	return true
+}
+
+func (w *World) CheatCurse(hero EntityID) bool {
+	i := indexOfEntity(w.entities, hero)
+	if i < 0 {
+		return false
+	}
+	n := w.sourceMutationCopy(i)
+	e := &n.entities[i]
+	if e.ActorLoad.Source.Class != 0 {
+		s := e.SourceNow()
+		s.Experience = 0
+		s.Stats[0], s.Stats[1], s.Stats[2], s.Stats[3] = 10, 10, 10, 1
+		if s.Class != 2 || n.sourceDerive == nil {
+			return false
+		}
+		derived, err := n.sourceDerive(s, e.ActorLoad.Accumulator, n.rules)
+		if err != nil {
+			return false
+		}
+		n.finishSourceDerive(i, derived)
+	} else {
+		e.NativeBasis = e.NativeBasis.WithBody(10)
+		e.Reaction, e.Mind, e.Spirit = 10, 10, 1
+		RefreshBook(n.rules, e, n.spells)
+		n.refreshSavedBookRoots(i)
+	}
+	*w = n
+	return true
+}
+
+func (w *World) SetSafeMode(enabled bool) { w.safeMode = enabled }
+
+// SetSmoothRegen spreads each health and mana gain over the sub-ticks of its
+// window. It is a launch option: not saved, not hashed.
+func (w *World) SetSmoothRegen(on bool) { w.smoothRegen = on }
+
+func (w *World) CheatSummon(template Entity, pack []ItemStack, worn [EquipSlots]ItemInstance, x, y int32) (EntityID, error) {
+	if _, ok := w.cellIndex(x, y); !ok {
+		return 0, fmt.Errorf("sim: cheat summon anchor is outside map")
+	}
+	return w.createActor(template, pack, worn, x, y, nearestFreeCell(x, y), false)
+}
+
+func (w *World) cheatHoldingCapacity(pack []ItemStack, worn *[EquipSlots]ItemInstance, ground bool) bool {
+	var values uint64
+	add := func(count uint32, effects int) bool {
+		width := uint64(effects) + 1
+		if uint64(count) > (MaxOriginalHoldingValues-values)/width {
+			return false
+		}
+		values += uint64(count) * width
+		return true
+	}
+	for i, e := range w.entities {
+		if !e.Alive() && !originalDyingEntity(e) {
+			continue
+		}
+		for _, stack := range w.carried[i] {
+			if !add(stack.Count, len(stack.Effects)) {
+				return false
+			}
+		}
+		for _, item := range w.equipment[i] {
+			if !add(1, len(item.Effects)) {
+				return false
+			}
+		}
+	}
+	for _, stack := range pack {
+		if !add(stack.Count, len(stack.Effects)) {
+			return false
+		}
+	}
+	if worn != nil {
+		for _, item := range worn {
+			if !add(1, len(item.Effects)) {
+				return false
+			}
+		}
+	}
+	if ground {
+		for _, sack := range w.sacks {
+			for _, item := range sack.ItemInstances {
+				if !add(1, len(item.Effects)) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func (w *World) cheatSummonOwner(owner uint32, x, y int32) (uint32, SavedGroupReference) {
+	for _, e := range w.entities {
+		if e.Owner != owner || e.OffMap || e.X != x || e.Y != y {
+			continue
+		}
+		if g := w.savedGroupFor(e.ID); g != nil {
+			if p, found := w.savedPlayerByID(g.ContainerID); found && p.Slot == owner {
+				if g.Owner.Class == 1 && g.Owner.Owner == owner {
+					return p.ID, g.Owner
+				}
+				return p.ID, SavedGroupReference{}
+			}
+		}
+	}
+	return w.uniqueSavedPlayerSlot(owner), SavedGroupReference{}
+}
+
+func (w *World) cheatActorKeyUsed(key uint32) bool {
+	for _, e := range w.entities {
+		if e.SourceBinding.Identity == key {
+			return true
+		}
+	}
+	for _, e := range w.originalDead {
+		if e.Source.Identity == key {
+			return true
+		}
+	}
+	return false
+}

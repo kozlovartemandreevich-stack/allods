@@ -1,0 +1,1113 @@
+package game
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"slices"
+	"strings"
+
+	"againrom/pkg/data"
+	"againrom/pkg/formats/sav"
+	"againrom/pkg/herokind"
+	"againrom/pkg/mapload"
+	"againrom/pkg/mod"
+	"againrom/pkg/sim"
+	"againrom/pkg/vfs"
+)
+
+// A mod mission is played by a guest party while the party waits. When the
+// declared win is recorded and the town would open, the campaign is written
+// as the town SAV the one producer writes at that point (the stash) and the
+// guest party opens the mod's mission alone. A guest mission may follow a
+// guest mission's win with no town between, as the original's AutoGetMission
+// opens the next mission (REG-SCN-063); the links make one chain. When the
+// last link is won, the stash comes back through the one town LOAD, with the
+// guest who joins recorded beside it as she ended her mission, and the town's
+// own grant of that companion takes her in that state (DIV-3023, DIV-4001).
+
+// guestMission is the session's record of a chain of mod missions and its
+// guest party.
+type guestMission struct {
+	// mission is the link under way, or the link of the guest who joins once
+	// the chain is won.
+	mission mod.Mission
+	// stash is the town SAV of the waiting party; nil once the chain is won.
+	stash []byte
+	// start is the party's first member as the link began; rest the others.
+	start mapload.PartyMember
+	rest  []mapload.PartyMember
+	// member is the companion this won link landed, as he ended it, waiting
+	// for a town's grant or a map's handover; nil on the link under way. The
+	// won links of a running chain are its previous records.
+	member *mapload.PartyMember
+	// chain is the links from the first to mission; empty is mission alone.
+	chain []mod.Mission
+	// hero is the waiting party's starting hero, which chooses a later link
+	// and which its npc records resolve against; nil when no link follows the
+	// first for any hero.
+	hero *guestHero
+	// fallen are the keys of the waiting party's members who fell in a link
+	// before this one: the stash still holds them, the party does not.
+	fallen   []string
+	previous *guestMission
+	// direct marks a mod's own mission started by its number: no win opened
+	// it, so its win brings the waiting party to the town with no link after.
+	direct bool
+}
+
+// assigned reports that the party was given to the mission at its start
+// instead of by the win before it: a campaign mission, or a direct start.
+func (g *guestMission) assigned() bool { return g.mission.Campaign() || g.direct }
+
+// guestHero is the class and figure of the waiting party's starting hero.
+type guestHero struct {
+	Mage      bool
+	FigureDir string
+}
+
+const maxWaitingGuests = 64
+
+// links are the chain's links from the first through the current one.
+func (g *guestMission) links() []mod.Mission {
+	if len(g.chain) == 0 {
+		return []mod.Mission{g.mission}
+	}
+	return g.chain
+}
+
+// party is the guest party the current link began with.
+func (g *guestMission) party() []mapload.PartyMember {
+	return mapload.CloneParty(append([]mapload.PartyMember{g.start}, g.rest...))
+}
+
+// The registry of met characters is the party and the waiting records: a
+// character the party holds is his party member, and one who played a won
+// mission away from the party waits as he ended it, one record per key,
+// until the party takes him in (a town's grant, a map's handover, or the
+// party he left, CampaignSession.rejoinWaiting). A mission that names him
+// plays him from there (Town.metMember).
+
+// registryKey is the key the registry holds member p by: his companion
+// record's identity (companionKey), else his party identity: a mod
+// character's "char:<key>" (guestMemberID), the hero's own.
+func registryKey(p mapload.PartyMember) string {
+	if npc := p.CompanionID(); npc != 0 {
+		return companionKey(npc)
+	}
+	return p.ID
+}
+
+// companionKey is the registry key of companion npc.
+func companionKey(npc int) string {
+	return mapload.Membership{Kind: mapload.CompanionMember, Identity: npc}.ID(0)
+}
+
+// joining is companion npc's waiting record (waitingRecord).
+func (g *guestMission) joining(npc int) (mapload.PartyMember, bool) {
+	return g.waitingRecord(companionKey(npc))
+}
+
+// waitingRecord is the waiting record of key, as he ended his mission, when
+// one is waiting: whatever town grants him, map hands him over or mission
+// names him next takes it instead of the installed record.
+func (g *guestMission) waitingRecord(key string) (mapload.PartyMember, bool) {
+	if key == "" {
+		return mapload.PartyMember{}, false
+	}
+	for _, m := range g.waiting() {
+		if registryKey(m) == key {
+			return m, true
+		}
+	}
+	return mapload.PartyMember{}, false
+}
+
+// waiting are the records of the chains won and waiting to join, the newest
+// first: a town that grants one of them takes it (joining), and a map that
+// hands one of them over mints its placement from it
+// (mapload.Table.Waiting). A link of a running chain that has been won
+// waits here already, so a later link's map may hand its companion over.
+func (g *guestMission) waiting() []mapload.PartyMember {
+	var out []mapload.PartyMember
+	for ; g != nil; g = g.previous {
+		if g.member == nil {
+			continue
+		}
+		m := mapload.CloneParty([]mapload.PartyMember{*g.member})[0]
+		m.StartingHero = false
+		out = append(out, m)
+	}
+	return out
+}
+
+// waits reports that this record holds companion npc's record, won and
+// waiting to join.
+func (g *guestMission) waits(npc int) bool { return g.holds(companionKey(npc)) }
+
+// holds reports that this record holds key's record, won and waiting to
+// join.
+func (g *guestMission) holds(key string) bool {
+	return g.member != nil && registryKey(*g.member) == key
+}
+
+// withWaiting is the waiting list g's link adds its members' records to, as
+// they ended the link, the first on top: a record of the same key that waits
+// already is replaced, for he played on. A nil member adds nothing; with no
+// member the list is unchanged.
+func (g *guestMission) withWaiting(link mod.Mission, start mapload.PartyMember, members ...*mapload.PartyMember) *guestMission {
+	var out, tail *guestMission
+	for _, m := range members {
+		if m == nil {
+			continue
+		}
+		c := mapload.CloneParty([]mapload.PartyMember{*m})[0]
+		r := &guestMission{mission: link, start: start, member: &c}
+		if out == nil {
+			out = r
+		} else {
+			tail.previous = r
+		}
+		tail = r
+	}
+	if out == nil {
+		return g.previous
+	}
+	return out.over(g.previous)
+}
+
+// fell is the keys fallen once g's link ends: those before, less members who
+// played it alive, and fallen in it.
+func (g *guestMission) fell(members []*mapload.PartyMember, fallen []string) []string {
+	out := slices.DeleteFunc(slices.Clone(g.fallen), func(k string) bool {
+		return slices.ContainsFunc(members, func(m *mapload.PartyMember) bool { return m != nil && registryKey(*m) == k })
+	})
+	for _, k := range fallen {
+		if !slices.Contains(out, k) {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// without is the list g less the records of keys.
+func (g *guestMission) without(keys []string) *guestMission {
+	var out, tail *guestMission
+	for p := g; p != nil; p = p.previous {
+		if p.member != nil && slices.Contains(keys, registryKey(*p.member)) {
+			continue
+		}
+		c := *p
+		c.previous = nil
+		if out == nil {
+			out = &c
+		} else {
+			tail.previous = &c
+		}
+		tail = &c
+	}
+	return out
+}
+
+// over is the list g with below's records after it, a record of below whose
+// key g holds dropped: one record per key, the newer one kept.
+func (g *guestMission) over(below *guestMission) *guestMission {
+	out := g.clone()
+	tail := out
+	for tail.previous != nil {
+		tail = tail.previous
+	}
+	for p := below; p != nil; p = p.previous {
+		if p.member != nil {
+			if _, ok := out.waitingRecord(registryKey(*p.member)); ok {
+				continue
+			}
+		}
+		c := *p
+		c.previous = nil
+		tail.previous = &c
+		tail = &c
+	}
+	return out
+}
+
+// heroParty is the party a link's npc records resolve against: the waiting
+// party's starting hero, else fallback.
+func (g *guestMission) heroParty(fallback []mapload.PartyMember) []mapload.PartyMember {
+	if g == nil || g.hero == nil {
+		return fallback
+	}
+	return []mapload.PartyMember{{StartingHero: true, PlayerCharacter: true, Mage: g.hero.Mage, FigureDir: g.hero.FigureDir}}
+}
+
+func (g *guestMission) clone() *guestMission {
+	if g == nil {
+		return nil
+	}
+	c := *g
+	c.previous = g.previous.clone()
+	c.stash = slices.Clone(g.stash)
+	c.start = mapload.CloneParty([]mapload.PartyMember{g.start})[0]
+	c.rest = mapload.CloneParty(g.rest)
+	c.chain = slices.Clone(g.chain)
+	c.fallen = slices.Clone(g.fallen)
+	if g.member != nil {
+		m := mapload.CloneParty([]mapload.PartyMember{*g.member})[0]
+		c.member = &m
+	}
+	if g.hero != nil {
+		h := *g.hero
+		c.hero = &h
+	}
+	return &c
+}
+
+// SetModMissions records the missions the mods declare and serves each one's
+// map and texts under its own mission number on this front end's filesystem:
+// a guest mission under a number of its own, a replacing mission over the
+// install's campaign mission. A declaration the campaign, the install or the
+// character catalog does not bear out, or whose map the map editor's rule
+// table reports an error for, is refused with the mod, the file and the line
+// (DIV-3256). The warnings of the same rules refuse nothing and come back as
+// lines naming the same mod, file and line. It runs once, after SetMods and
+// the other mod tables and before any game is opened.
+func (f *FrontEnd) SetModMissions(d mod.MissionData) (warnings []string, err error) {
+	_, warnings, err = f.setModMissions(d, nil)
+	return warnings, err
+}
+
+// setModMissions is SetModMissions answering the missions a later mod
+// replaced. The file form's maps are admitted first by the counterpart test
+// campaignMap, a file without a counterpart coming back as a warning; then
+// the records merge through mod.MergeMissions. handed are the mission
+// numbers the mods' town rows hand out, which reach an added mission.
+func (f *FrontEnd) setModMissions(declared mod.MissionData, handed []int) ([]mod.Override, []string, error) {
+	if declared.Empty() {
+		return nil, nil, nil
+	}
+	if f == nil || f.Table == nil || f.Archives == nil || f.Archives.Containers == nil {
+		return nil, nil, errors.New("the front end has no definition table or archives to carry the mods' missions")
+	}
+	declared, unmatched, err := declared.Listed(f.campaignMap)
+	if err != nil {
+		return nil, nil, err
+	}
+	f.Table.Mods.Set = f.Table.Mods.Set.Settled(declared)
+	f.Archives.mapChecks.settle(f.Table.Mods.Set)
+	if declared.Empty() {
+		return nil, unmatched, nil
+	}
+	declared.HandedOut = handed
+	d, overrides, err := mod.MergeMissions(declared)
+	if err != nil {
+		return nil, nil, err
+	}
+	spine := f.Campaign.Value()
+	held := campaignOf(f.Archives.Game()).missionNumbers(spine, f.Archives.Containers)
+	spine.Main, spine.Side, spine.Offered = held.Main, held.Side, held.Offered
+	c, err := spine.withModMissions(d)
+	if err != nil {
+		return nil, nil, err
+	}
+	src := f.Archives.Containers
+	var met []string
+	for _, m := range d.Missions {
+		bad := func(format string, args ...any) error {
+			return itemFileError(m.Mod, m.File, m.Line, format, args...)
+		}
+		if err := checkAdjust(f.Table, m); err != nil {
+			return nil, nil, itemFileError(m.Mod, m.File, m.AdjustLine, "%v", err)
+		}
+		if line, err := f.checkCompanion(c, d, m); err != nil {
+			return nil, nil, bad("%v", err)
+		} else if line != "" {
+			met = append(met, line)
+		}
+		address, _ := MissionMap(m.Number)
+		if m.Campaign() {
+			if err := f.checkReplacing(m, address); err != nil {
+				return nil, nil, bad("%v", err)
+			}
+			if err := checkGuest(c, src, d, m); err != nil {
+				return nil, nil, bad("%v", err)
+			}
+			if err := f.checkGuestParty(m, m.Number); err != nil {
+				return nil, nil, bad("%v", err)
+			}
+			continue
+		}
+		if err := checkGuest(c, src, d, m); err != nil {
+			return nil, nil, bad("%v", err)
+		}
+		town, _ := c.NextMission(d.Chain(m)[0].After)
+		if err := f.checkGuestParty(m, town.Mission); err != nil {
+			return nil, nil, itemFileError(m.Mod, m.File, m.PartyLine, "%v", err)
+		}
+	}
+	warnings, err := f.checkModMaps(d)
+	if err != nil {
+		return nil, nil, err
+	}
+	warnings = append(append(unmatched, warnings...), met...)
+	files := f.modFileLayer(mod.Precedence{}, nil)
+	selector := LanguageSelector(src)
+	for _, m := range d.Missions {
+		if err := files.checkDialogueVoices(m); err != nil {
+			return nil, nil, err
+		}
+		serve := func(address string, b []byte) error {
+			return files.serveBytes(m.Mod, m.File, address, b)
+		}
+		address, _ := MissionMap(m.Number)
+		if m.Map != "" || len(m.MapBytes) != 0 {
+			if err := serve(address, m.MapBytes); err != nil {
+				return nil, nil, err
+			}
+		}
+		dir := missionPageDirSource.at(m.Number).path
+		// A page of the other language gives way to the install's page.
+		held := m.HeldPageLayer()
+		installed := mod.PageLayer{Source: mod.PageInstall, Lang: held.Lang, Files: map[string][]byte{}}
+		for name := range m.OtherLanguageTexts {
+			if installText(src, missionPageSource.named(dir+name), TextCode{}).present() {
+				installed.Files[name] = nil
+			}
+		}
+		pages := mod.ResolvePages(nil, installed, held)
+		for _, name := range slices.Sorted(maps.Keys(pages)) {
+			if pages[name].Source != mod.PageMod {
+				continue
+			}
+			if err := serve(dir+name, EncodeInstallTextFile(pages[name].Bytes, selector)); err != nil {
+				return nil, nil, err
+			}
+		}
+		for _, name := range slices.Sorted(maps.Keys(m.DialogueFiles)) {
+			if err := serve(dir+"dialogs/"+name+".toml", m.DialogueFiles[name]); err != nil {
+				return nil, nil, err
+			}
+		}
+		if m.Title != "" {
+			if err := serve(dir+titlePage, []byte(EncodeModText(m.Title, selector))); err != nil {
+				return nil, nil, err
+			}
+		}
+		if m.Brief != "" {
+			if err := serve(dir+briefingPage, []byte(EncodeModText(m.Brief, selector))); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	f.Table.Mods.Missions = d
+	f.Campaign = resolved(c, nil)
+	if f.Town != nil {
+		f.Town.camp = c
+	}
+	return overrides, warnings, nil
+}
+
+// checkGuest validates the mission and its chain. Where the companion it
+// lands joins follows from where the campaign meets him (joinCatalog.meeting).
+func checkGuest(c Campaign, src *vfs.FS, d mod.MissionData, m mod.Mission) error {
+	if m.Campaign() {
+		return nil
+	}
+	address, _ := MissionMap(m.Number)
+	switch {
+	case m.Number%mainMissionStride == 0:
+		return fmt.Errorf("number %d is a multiple of %d, the numbers of the campaign's main missions", m.Number, mainMissionStride)
+	case slices.Contains(c.Side, m.Number) || slices.Contains(c.Offered, m.Number):
+		return fmt.Errorf("number %d is a mission of this install's campaign", m.Number)
+	}
+	if _, err := src.ReadFile(address); err == nil {
+		return fmt.Errorf("number %d is a map of this install (%s)", m.Number, address)
+	}
+	chain := d.Chain(m)
+	root := chain[0]
+	if !slices.Contains(c.Main, root.After) {
+		return fmt.Errorf("after %d is not a main mission of this install's campaign, nor a guest mission of the active mods", root.After)
+	}
+	_, next, ok := c.opensTown(root.After)
+	switch {
+	case next != -1:
+		return fmt.Errorf("mission %d is followed by mission %d, not by a town", root.After, next)
+	case !ok:
+		return fmt.Errorf("the win of mission %d opens no town", root.After)
+	}
+	return nil
+}
+
+// landingTown is the town of chapter a won mission m returns the campaign
+// to: the town its chain's first win opens, or a campaign mission's own;
+// the mission's number when no town follows.
+func landingTown(c Campaign, d mod.MissionData, m mod.Mission) int {
+	if m.Campaign() {
+		if towns := c.missionTowns[m.Number]; len(towns) > 0 {
+			return towns[0]
+		}
+		return m.Number
+	}
+	if chain := d.Chain(m); len(chain) > 0 {
+		if town, ok := c.NextMission(chain[0].After); ok {
+			return town.Mission
+		}
+	}
+	return m.Number
+}
+
+// checkCompanion answers where the campaign meets the companion mission m
+// lands, after its win: a refusal for a guest who is no companion of the
+// campaign, and a warning line when the campaign meets him nowhere after it,
+// so his record joins nowhere while the mission still plays.
+func (f *FrontEnd) checkCompanion(c Campaign, d mod.MissionData, m mod.Mission) (string, error) {
+	npc := m.Companion()
+	if npc == 0 {
+		return "", nil
+	}
+	met := newTownInstall(f.Table, data.BodyList{}, c, nil).joins(mapHandovers(c, f.Archives.Containers, f.Table)...)
+	if m.Guest != 0 && !met.holds(npc) {
+		return "", fmt.Errorf("companion %d is no companion of this install's campaign: no town grants him and no map hands him over", npc)
+	}
+	if _, ok := met.meeting(npc, landingTown(c, d, m)); !ok {
+		return itemFileError(m.Mod, m.File, m.Line, "companion %d of mission %d is met nowhere after it; his record joins nowhere", npc, m.Number).Error(), nil
+	}
+	return "", nil
+}
+
+// checkGuestParty refuses a party member of guest mission m, whose chain ends
+// in the town of chapter town, that the character catalog does not hold or
+// that the one builder cannot build: a level the character has no row for,
+// an item no cell of its kind holds, a name the install cannot draw.
+func (f *FrontEnd) checkGuestParty(m mod.Mission, town int) error {
+	ref := []mapload.PartyMember{{StartingHero: true, PlayerCharacter: true}}
+	for _, g := range m.Party {
+		if g.Hero {
+			continue
+		}
+		if _, err := f.guestMember(g, town, ref); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// guestLevelMissions is the width of one band of the composed npc rows: a
+// composed record takes the row of band mission/40 (HERO-JOIN-120), so level
+// L is the band of mission (L-1)*40.
+const guestLevelMissions = 40
+
+// guestMemberID is the party identity of a guest member: the npc record's
+// own for a record of npc.reg, else the mod character's key.
+func guestMemberID(c mod.Character) string {
+	if c.NPC != 0 {
+		return (mapload.Membership{Kind: mapload.CompanionMember, Identity: int(c.NPC)}).ID(0)
+	}
+	return "char:" + c.Key
+}
+
+// guestMember builds member g of a guest party whose chain ends in the town
+// of chapter town, resolved against ref, through the one builder of a
+// persistent party member (DIV-4002).
+func (f *FrontEnd) guestMember(g mod.GuestMember, town int, ref []mapload.PartyMember) (mapload.PartyMember, error) {
+	return f.townInstall().guestMember(g, town, ref, f.textSelector())
+}
+
+// guestMember is the member g of the install's definitions; selector is the
+// font a mod character's own name is encoded for.
+func (in townInstall) guestMember(g mod.GuestMember, town int, ref []mapload.PartyMember, selector int) (mapload.PartyMember, error) {
+	t := in.table
+	c, ok := catalogCharacter(t, g.Character)
+	if !ok {
+		return mapload.PartyMember{}, fmt.Errorf("character %q is not in the character catalog (npc<n> of npc.reg, or the key of a mod's [[character]])", g.Character)
+	}
+	cells, worn, pack := rowGear(g.RowGear, t)
+	s, err := guestSpec(t, c, g, cells, town)
+	if err != nil {
+		return mapload.PartyMember{}, err
+	}
+	name := ""
+	if c.NPC == 0 && c.Name != "" {
+		if name, err = encodeSaveLabel(c.Name, selector); err != nil {
+			return mapload.PartyMember{}, fmt.Errorf("character %q: the name %q cannot be drawn by this install: %v", g.Character, c.Name, err)
+		}
+	}
+	// A record that is one definition row is one named person; the town's
+	// companion line names only the composed archetypes.
+	if _, direct := t.NPC.ServerID(c.NPC); c.NPC != 0 && (s.Row > 0 || direct) {
+		e, _ := t.NPCCatalog.Entry(c.NPC)
+		name = e.Name
+		if name == "" {
+			name = in.localizedNPC(int(c.NPC)-1, c.Key)
+		}
+	}
+	member, ok := in.character(s, name, ref)
+	if !ok {
+		return mapload.PartyMember{}, fmt.Errorf("character %q has no valid Humans definition with a unique server id and resolvable equipment", g.Character)
+	}
+	if len(worn) > 0 || len(pack) > 0 {
+		if err := mapload.WearPartyCells(&member, worn, pack, t, materializeStartingWeapon); err != nil {
+			return mapload.PartyMember{}, fmt.Errorf("character %q: %v", g.Character, err)
+		}
+	}
+	member.ID = guestMemberID(c)
+	return member, nil
+}
+
+// guestSpec is what the builder builds for member g, character c of the
+// catalog: an npc record resolved at its level's band, or by default for the
+// town's chapter as the town grants it; a mod character's row, or the row of
+// its family at the level, by default the band of the town's chapter; with
+// the face c sets and the cells of g's gear (rowGear).
+func guestSpec(t *mapload.Table, c mod.Character, g mod.GuestMember, cells map[int]string, town int) (mapload.CharacterSpec, error) {
+	s := mapload.CharacterSpec{NPC: c.NPC, Face: c.Face, Cells: cells}
+	if t == nil || t.Humans == nil {
+		return s, fmt.Errorf("character %q has no Humans collection", g.Character)
+	}
+	if c.NPC != 0 {
+		s.Mission = town
+		if g.Level > 0 {
+			if _, direct := t.NPC.ServerID(c.NPC); direct {
+				return s, fmt.Errorf("character %q is one definition row; it takes no level", g.Character)
+			}
+			s.Mission = (g.Level - 1) * guestLevelMissions
+		}
+		_, direct := t.NPC.ServerID(c.NPC)
+		_, _, composed := t.NPC.ComposedArchetype(c.NPC, false, false)
+		if !direct && !composed {
+			portrait := CatalogFaces(t)[c.NPC]
+			selector := herokind.Of(portrait.Tokens.Has(data.NPCTokenMage), portrait.Tokens.Has(data.NPCTokenFemale)).Index()
+			// DIV-4003: a dialogue-only record borrows an archetype's row.
+			level := g.Level
+			if level == 0 {
+				level = min(town/guestLevelMissions+1, mod.MaxGuestLevel)
+			}
+			name := data.ChargenBaseNames()[selector]
+			if level > 1 {
+				name = fmt.Sprintf("%s_%d", name, level)
+			}
+			row, err := levelRow(t.Humans, name, 0, town)
+			if err != nil {
+				return s, fmt.Errorf("character %q has no DataBinID; default: %v", g.Character, err)
+			}
+			s.Row = row
+			if s.Face == 0 && portrait.Kind == data.NPCFigure {
+				s.Face = int32(portrait.Face)
+			}
+		}
+	} else {
+		row, err := levelRow(t.Humans, c.Row, g.Level, town)
+		if err != nil {
+			return s, fmt.Errorf("character %q: %v", g.Character, err)
+		}
+		s.Row = row
+	}
+	if err := mapload.CheckCharacterCells(t, s.Cells); err != nil {
+		return s, fmt.Errorf("character %q: no item of its cell is %v", g.Character, err)
+	}
+	return s, nil
+}
+
+// rowGear is the gear g a mission row gives one character, in the cells of a
+// person's row, for a party member and an adjustment alike: cells are the
+// cells g names (the weapon, the shield and, when Armour is set, all eight
+// armour cells, those it does not name emptied); worn are its Wear items
+// sorted into cells (mapload.PartyItemCells), which he wears over what the
+// cells give him; pack the Wear items no cell takes, then Pack.
+func rowGear(g mod.RowGear, t *mapload.Table) (cells, worn map[int]string, pack []string) {
+	if len(g.Wear) > 0 && t != nil {
+		worn, pack = mapload.PartyItemCells(g.Wear, t)
+	}
+	return gearCells(g), worn, append(pack, g.Pack...)
+}
+
+// gearCells are the cells g names; nil when it names none.
+func gearCells(g mod.RowGear) map[int]string {
+	cells := map[int]string{}
+	if g.Weapon != nil {
+		cells[data.HumanCellWeapon] = *g.Weapon
+	}
+	if g.Shield != nil {
+		cells[data.HumanCellShield] = *g.Shield
+	}
+	if g.Armour != nil {
+		for cell := data.HumanCellArmour; cell < data.HumanCellCount; cell++ {
+			cells[cell] = ""
+			if i := cell - data.HumanCellArmour; i < len(g.Armour) {
+				cells[cell] = g.Armour[i]
+			}
+		}
+	}
+	if len(cells) == 0 {
+		return nil
+	}
+	return cells
+}
+
+// levelRow is the row name names at level: the row of that name when no level
+// is set, else the row of its family named family_level, the family's band
+// for the town's chapter when no level is set and name is a family.
+func levelRow(c data.Collection, name string, level, town int) (int, error) {
+	rows := characterRows(c, name)
+	if len(rows) == 0 {
+		return 0, fmt.Errorf("no definition row is named %q, nor is %q a family of tier rows", name, name)
+	}
+	family := name
+	if c.EntryName(rows[0]) == name {
+		if level == 0 {
+			return rows[0], nil
+		}
+		at := strings.LastIndexByte(name, '_')
+		if at <= 0 || !allDigits(name[at+1:]) {
+			return 0, fmt.Errorf("the row %q is no tier of a family; it takes no level", name)
+		}
+		family = name[:at]
+	}
+	if level == 0 {
+		level = min(town/guestLevelMissions+1, mod.MaxGuestLevel)
+	}
+	want := fmt.Sprintf("%s_%d", family, level)
+	for _, i := range characterRows(c, want) {
+		if c.EntryName(i) == want {
+			return i, nil
+		}
+	}
+	return 0, fmt.Errorf("no definition row is named %q, the row of level %d of %q", want, level, family)
+}
+
+// guestParty builds the party link m opens with in a chain that ends in the
+// town of chapter town, against ref, the waiting party. A member m names
+// comes from continuing (the previous link's party, a stash's records), else
+// from the registry (metMember); only a key never met is built and takes
+// the row's grants (at a new game's start, every member). The first member
+// leads: the mission's player character is she.
+func (f *FrontEnd) guestParty(m mod.Mission, town int, ref, continuing []mapload.PartyMember, newGame bool) ([]mapload.PartyMember, error) {
+	again := func(key string) (mapload.PartyMember, bool) {
+		for _, p := range continuing {
+			if registryKey(p) == key {
+				return mapload.CloneParty([]mapload.PartyMember{p})[0], true
+			}
+		}
+		return f.Town.metMember(key, ref)
+	}
+	if m.MainParty {
+		// The main party plays the link as it stands: ref is the waiting
+		// party, which no stash holds while the main party plays.
+		if len(ref) == 0 {
+			return nil, fmt.Errorf("the party has no member to play mission %d", m.Number)
+		}
+		return mapload.CloneParty(ref), nil
+	}
+	var party []mapload.PartyMember
+	if len(m.Party) == 0 {
+		member, ok := again(companionKey(m.Guest))
+		// The companion comes as the campaign would hand him over at the
+		// town the chain ends in; a row of the old form names that chapter.
+		chapter := m.Chapter
+		if chapter == 0 {
+			chapter = town
+		}
+		if !ok {
+			member, ok = townCompanion(f.townInstall(), chapter, m.Guest, ref)
+			member.ID = companionKey(m.Guest)
+		}
+		if !ok {
+			return nil, fmt.Errorf("companion %d of chapter %d is not built for this party", m.Guest, chapter)
+		}
+		party = append(party, member)
+	}
+	for _, g := range m.Party {
+		var member mapload.PartyMember
+		built := newGame
+		if g.Hero {
+			hero := mapload.StartingHero(mapload.OwnParty(ref))
+			ok := false
+			if member, ok = again(hero.ID); !ok {
+				if hero.Hero == (data.Hero{}) {
+					return nil, fmt.Errorf("the party has no hero to play mission %d", m.Number)
+				}
+				member = hero
+			}
+		} else {
+			c, _ := catalogCharacter(f.Table, g.Character)
+			ok := false
+			if member, ok = again(guestMemberID(c)); !ok {
+				var err error
+				if member, err = f.guestMember(g, town, ref); err != nil {
+					return nil, err
+				}
+				built = true
+			}
+		}
+		if built {
+			if err := grantGuestMember(&member, g, f.Table); err != nil {
+				return nil, fmt.Errorf("party member %s: %v", g.ID(), err)
+			}
+		}
+		party = append(party, member)
+	}
+	for i := range party {
+		party[i].StartingHero = i == 0
+		party[i].PlayerCharacter = true
+	}
+	return party, nil
+}
+
+// metMember is the registry's one reader: the member of ref, the party as it
+// stands, whose key is key, else key's waiting record; false for a key never
+// met, whom the party builder builds.
+func (t *Town) metMember(key string, ref []mapload.PartyMember) (mapload.PartyMember, bool) {
+	if p, ok := partyMember(key, ref); ok {
+		return p, true
+	}
+	if key == "" {
+		return mapload.PartyMember{}, false
+	}
+	return t.waitingRecord(key)
+}
+
+// partyMember is metMember's party step.
+func partyMember(key string, ref []mapload.PartyMember) (mapload.PartyMember, bool) {
+	if key == "" {
+		return mapload.PartyMember{}, false
+	}
+	for _, p := range ref {
+		if registryKey(p) == key {
+			return mapload.CloneParty([]mapload.PartyMember{p})[0], true
+		}
+	}
+	return mapload.PartyMember{}, false
+}
+
+// grantGuestMember gives member p what its row g asks beyond the character:
+// each row of mod.GuestRows the member asks for runs its step of
+// guestRowSteps, in the order of the rows. The best gear is the last row, so
+// what it derives counts the skills and the book.
+func grantGuestMember(p *mapload.PartyMember, g mod.GuestMember, table *mapload.Table) error {
+	for i, r := range mod.GuestRows {
+		if !r.Has(g) {
+			continue
+		}
+		if err := guestRowSteps[i].grant(p, table); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// modMapInspector is the map editor's inspector over this front end's tables,
+// the rule table's one reader at the mod load.
+func (f *FrontEnd) modMapInspector() (*MapInspector, error) {
+	structures, err := f.Archives.mapChecks.structureSet(f.Archives.Containers)
+	if errors.Is(err, fs.ErrNotExist) {
+		structures, err = nil, nil // the structure-kind rule has no table to hold the map against
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &MapInspector{archives: f.Archives, table: f.Table, structures: structures}, nil
+}
+
+// checkModMaps runs the map editor's rule table over the map of every mission
+// the mods declare, with the texts that mission ships. An error finding
+// refuses the mission; the lines of the warnings come back.
+func (f *FrontEnd) checkModMaps(d mod.MissionData) ([]string, error) {
+	var x *MapInspector
+	var warnings []string
+	for _, m := range d.Missions {
+		if m.Campaign() && m.Map == "" {
+			continue
+		}
+		kept := f.Archives.mapChecks.answer(m)
+		if !kept.checked {
+			if x == nil {
+				var err error
+				if x, err = f.modMapInspector(); err != nil {
+					return nil, err
+				}
+			}
+			address, _ := MissionMap(m.Number)
+			kept.findings, kept.checked = x.CheckModMap(m, address), true
+		}
+		var refusals []string
+		for _, finding := range kept.findings {
+			if finding.Error {
+				refusals = append(refusals, finding.Line())
+				continue
+			}
+			warnings = append(warnings, itemFileError(m.Mod, m.File, m.Line, "map %s: %s", m.Map, finding.Line()).Error())
+		}
+		if len(refusals) > 0 {
+			return nil, itemFileError(m.Mod, m.File, m.Line, "map %s: %s", m.Map, strings.Join(refusals, "; "))
+		}
+	}
+	return warnings, nil
+}
+
+// checkReplacing refuses a replacing mission whose number is no mission of
+// this install's campaign or whose map the mission build refuses.
+func (f *FrontEnd) checkReplacing(m mod.Mission, address string) error {
+	c := f.Campaign.Value()
+	if m.Kind == mod.MissionReplace || m.Map == "" || containsMission(c.Main, m.Number) || containsMission(c.Side, m.Number) || containsMission(c.Offered, m.Number) {
+		if err := f.installedCampaignMap(m.Number, address); err != nil {
+			return err
+		}
+	} else if _, err := f.Archives.Containers.ReadFile(address); err == nil {
+		return fmt.Errorf("number %d is a map of this install (%s)", m.Number, address)
+	}
+	if m.Map == "" {
+		return nil
+	}
+	kept := f.Archives.mapChecks.answer(m)
+	if kept.opened {
+		return nil
+	}
+	if _, err := MapOpener(f.Archives.Game())(m.MapBytes); err != nil {
+		return fmt.Errorf("map %s: %v", m.Map, err)
+	}
+	kept.opened = true
+	return nil
+}
+
+// campaignMap is the counterpart test of a mod's map: nil when mission n is
+// a mission of this install's campaign whose map the install holds at
+// MissionMap(n), and the reason otherwise.
+func (f *FrontEnd) campaignMap(n int) error {
+	address, ok := MissionMap(n)
+	if !ok {
+		return fmt.Errorf("number %d is no mission number", n)
+	}
+	return f.installedCampaignMap(n, address)
+}
+
+// installedCampaignMap refuses a number that is no mission of this install's
+// campaign, or whose map at address the install does not hold.
+func (f *FrontEnd) installedCampaignMap(n int, address string) error {
+	numbers := campaignOf(f.Archives.Game()).missionNumbers(f.Campaign.Value(), f.Archives.Containers)
+	return numbers.Check(f.Archives.Containers, n, address)
+}
+
+// startGuestMission is the guest half of the win of mission n: when a mod
+// mission plays after it, the campaign is written as the town SAV of this
+// moment and the guest party is built as the town would grant its members.
+// It answers the mission to open, or zero and the reason none opens.
+func (f *FrontEnd) startGuestMission(n int, w *sim.World, assigned *mod.Mission, waiting []mapload.PartyMember, candidate *restoreCandidate) (int, string) {
+	if candidate != nil {
+		draft := *f
+		draft.CampaignSession = CampaignSession{}
+		draft.CampaignSession.adopt(candidate)
+		f = &draft
+	}
+	if f.Table == nil {
+		return 0, ""
+	}
+	missions := f.Table.Mods.Missions
+	m, ok := missions.AfterWin(n, mapload.StartingHeroKind(mapload.HeroHold{Party: f.Carried}))
+	if assigned != nil {
+		m, ok = *assigned, true
+	}
+	if !ok {
+		return 0, ""
+	}
+	// A mission started by its number plays for the heroes it names.
+	if hero := mapload.StartingHeroKind(mapload.HeroHold{Party: waiting}); assigned != nil && !m.Campaign() && !m.Heroes().Holds(hero) {
+		return 0, fmt.Sprintf("mod %q: mission %d plays for %s, and this hero is a %s", m.Mod, m.Number, m.Heroes(), hero)
+	}
+	for pending, count := f.missionIdentity(n).record, 0; pending != nil; pending, count = pending.previous, count+1 {
+		if count >= maxWaitingGuests-1 {
+			return 0, fmt.Sprintf("mod %q: the waiting guest limit is %d", m.Mod, maxWaitingGuests)
+		}
+	}
+	in := f.townInstall()
+	// The chain ends in the town the win before its first link opens, also
+	// when a link the main party played starts this one.
+	town := landingTown(in.campaign, missions, m)
+	if assigned == nil {
+		waiting = f.Carried
+	} else {
+		town = m.Number
+	}
+	party, err := f.guestParty(m, town, waiting, nil, candidate != nil)
+	if err != nil {
+		return 0, fmt.Sprintf("mod %q: %v", m.Mod, err)
+	}
+	g := &guestMission{mission: m, start: party[0], rest: party[1:], chain: missions.Chain(m),
+		direct: assigned != nil && !m.Campaign()}
+	if g.main() {
+		g.rest = nil
+	}
+	if missions.Follows(m.Number) {
+		p := mapload.StartingHero(f.Carried)
+		g.hero = &guestHero{Mage: p.Mage, FigureDir: p.FigureDir}
+	} else if g.leavesHeroOut() {
+		// The hero is in no member of the party, and the waiting party keeps
+		// his kind for the speakers whose face depends on it.
+		k := mapload.StartingHeroKind(mapload.HeroHold{Party: waiting})
+		g.hero = &guestHero{Mage: k.Mage(), FigureDir: string(data.FigureDirFor(k.Mage(), k.Female()))}
+	}
+	// Only a campaign mission's party waits where the campaign stands.
+	waits := assigned != nil && m.Campaign()
+	if assigned == nil {
+		f.Town.Arrive()
+		f.retainReturnCity(in, n, w)
+	}
+	if g.main() {
+		// No party waits: the campaign goes on in the session, and the
+		// records waiting to join stay below the link.
+		g.previous = f.Town.guest
+		f.Town.guest = g
+		if candidate != nil {
+			candidate.guest = g
+		}
+		return m.Number, ""
+	}
+	draft := *f
+	t := *f.Town
+	draft.Town, draft.Carried = &t, waiting
+	if g.direct {
+		// Only the stash arrives: the mission starts over the town as it is.
+		t.records.children = slices.Clone(t.records.children)
+		t.Arrive()
+	}
+	t.open = true
+	var s Snapshot
+	mode := captureTimer
+	if candidate != nil {
+		mode = captureNewGameGuest
+	}
+	err = draft.captureSave(mode, false, func(c Snapshot, _ string) error {
+		s = c
+		if waits {
+			s.Open = f.Town.Open()
+		}
+		s.guestWaiting = waits
+		return nil
+	})
+	if err == nil {
+		if g.stash, err = draft.ExportCurrentSave(s, "guest"); err == nil {
+			f.Town.guest = g
+			if candidate != nil {
+				candidate.guest = g
+			}
+			return m.Number, ""
+		}
+	}
+	return 0, fmt.Sprintf("mod %q: the waiting party could not be written: %v", m.Mod, err)
+}
+
+// currentGuest is the supplement's record of a guest party: the mod and the
+// link under way, the stash while the chain runs, the party at the link's
+// start (Start and Party), the guest who joins as she ended her link once it
+// is won, and the waiting party's starting hero when a link follows the
+// first for some hero. A save of a chain of one link writes neither Party
+// nor Hero.
+type currentGuest struct {
+	Mod      string
+	Key      string
+	Number   int
+	Stash    []byte               `json:",omitempty"`
+	Start    *currentPartyMember  `json:",omitempty"`
+	Member   *currentPartyMember  `json:",omitempty"`
+	Party    []currentPartyMember `json:",omitempty"`
+	Hero     *guestHero           `json:",omitempty"`
+	Previous *currentGuest        `json:",omitempty"`
+	// Fallen is absent from an older save, which reads as none.
+	Fallen []string `json:",omitempty"`
+	// Direct is absent from a save written before a mission could start by
+	// its number with a party, which reads as a mission a win opened.
+	Direct bool `json:",omitempty"`
+}
+
+func (g *guestMission) record() *currentGuest {
+	if g == nil {
+		return nil
+	}
+	start := captureCurrentParty(0, g.start)
+	r := &currentGuest{Mod: g.mission.Mod, Key: g.mission.Key, Number: g.mission.Number, Stash: slices.Clone(g.stash), Start: &start}
+	r.Previous, r.Direct, r.Fallen = g.previous.record(), g.direct, slices.Clone(g.fallen)
+	if g.member != nil {
+		m := captureCurrentParty(0, *g.member)
+		r.Member = &m
+	}
+	for _, p := range g.rest {
+		r.Party = append(r.Party, captureCurrentParty(0, p))
+	}
+	if g.hero != nil {
+		h := *g.hero
+		r.Hero = &h
+	}
+	return r
+}
+
+// restoreGuest is the guest a save records, checked against the missions the
+// active mods declare. A save of a mod mission or of a waiting guest loads
+// only under the mod that declares that mission; the chain is the declared
+// chain that mission ends.
+func restoreGuest(s *currentSessionData, mods mapload.ModContext) (*guestMission, error) {
+	if s == nil || s.Guest == nil {
+		return nil, nil
+	}
+	r := s.Guest
+	for p, depth := r, 0; p != nil; p, depth = p.Previous, depth+1 {
+		if depth >= maxWaitingGuests {
+			return nil, fmt.Errorf("too many waiting guests")
+		}
+	}
+	m, ok := mods.Missions.Find(r.Mod, r.Key)
+	if !ok {
+		return nil, modMarkRefusal("this save plays mission %q of mod %q, which no active mod declares; start with that mod to load it", r.Key, r.Mod)
+	}
+	if m.Number != r.Number {
+		return nil, modMarkRefusal("this save plays mission %q of mod %q as mission %d; the active mod declares mission %d", r.Key, r.Mod, r.Number, m.Number)
+	}
+	g := &guestMission{mission: m, chain: mods.Missions.Chain(m), direct: r.Direct && !m.Campaign()}
+	if r.Previous != nil {
+		var err error
+		g.previous, err = restoreGuest(&currentSessionData{Guest: r.Previous}, mods)
+		if err != nil {
+			return nil, err
+		}
+	}
+	// A link the main party plays has no stash and lands no one.
+	main := r.Stash == nil && r.Member == nil && len(r.Party) == 0 && m.MainParty && !m.Campaign()
+	switch {
+	case r.Start == nil || r.Stash == nil && r.Member == nil && !main,
+		r.Member != nil && r.Stash == nil && !m.GuestParty(),
+		r.Stash == nil && !main && (len(r.Party) != 0 || r.Hero != nil),
+		len(r.Party) >= mod.MaxGuestParty:
+		return nil, fmt.Errorf("invalid current guest record of mod %q", r.Mod)
+	}
+	if len(r.Stash) > sav.MaxNativeActions {
+		return nil, fmt.Errorf("current guest record of mod %q is too large", r.Mod)
+	}
+	g.stash, g.start = slices.Clone(r.Stash), r.Start.restore()
+	for _, p := range r.Party {
+		g.rest = append(g.rest, p.restore())
+	}
+	if r.Hero != nil {
+		h := *r.Hero
+		g.hero = &h
+	}
+	if r.Stash != nil && len(r.Fallen) < maxWaitingGuests {
+		g.fallen = slices.Clone(r.Fallen)
+	}
+	if r.Member != nil {
+		member := r.Member.restore()
+		if r.Stash != nil {
+			// A save of a running link written when a chain kept one record
+			// holds the record of the earlier link that landed him.
+			i := slices.IndexFunc(g.chain, func(l mod.Mission) bool {
+				return l.Number != m.Number && l.Companion() == member.CompanionID()
+			})
+			if i < 0 {
+				return nil, fmt.Errorf("current guest record of mod %q names companion %d, whom no earlier link lands", r.Mod, member.CompanionID())
+			}
+			g.previous = g.withWaiting(g.chain[i], r.Start.restore(), &member)
+		} else if npc := m.Companion(); npc != 0 && member.CompanionID() != npc {
+			return nil, fmt.Errorf("current guest record of mod %q names companion %d, not %d", r.Mod, member.CompanionID(), npc)
+		} else {
+			g.member = &member
+		}
+	}
+	return g, nil
+}

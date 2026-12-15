@@ -1,0 +1,90 @@
+settings saved to $T/starter.ini
+[starter]
+againrom =
+close-on-play = false
+last-base =
+[mods]
+dir =
+enabled =
+accept-unmarked = false
+[options]
+sound = default
+volume =
+movies = true
+video = normal
+window-filter = catmull-rom
+markers = false
+chicken = false
+smooth-regen = false
+window = false
+cursor-in-window = false
+saves =
+mission =
+picker = false
+skill =
+shop-stock-multiplier = 1
+extra =
+
+-rw-------
+settings saved to $T/starter.ini
+; old
+old = 1
+[starter]
+againrom =
+close-on-play = false
+last-base =
+[mods]
+dir =
+enabled =
+accept-unmarked = false
+[options]
+sound = default
+volume =
+movies = true
+video = normal
+window-filter = catmull-rom
+markers = false
+chicken = false
+smooth-regen = false
+window = false
+cursor-in-window = false
+saves =
+mission =
+picker = false
+skill =
+shop-stock-multiplier = 1
+extra =
+
+-rw-------
+settings saved to $T/new/deeper/starter.ini
+[starter]
+againrom =
+close-on-play = false
+last-base =
+[mods]
+dir =
+enabled =
+accept-unmarked = false
+[options]
+sound = default
+volume =
+movies = true
+video = normal
+window-filter = catmull-rom
+markers = false
+chicken = false
+smooth-regen = false
+window = false
+cursor-in-window = false
+saves =
+mission =
+picker = false
+skill =
+shop-stock-multiplier = 1
+extra =
+
+-rw-------
+bad=yes
+blocked
+new
+starter.ini

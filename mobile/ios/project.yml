@@ -1,0 +1,43 @@
+name: AgainROM
+options:
+  bundleIdPrefix: com.againrom
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  AgainROM:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+    dependencies:
+      - framework: Frameworks/Againrom.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.againrom.allods2
+        PRODUCT_NAME: "AgainROM"
+        INFOPLIST_FILE: Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.9"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        ENABLE_BITCODE: "NO"
+        OTHER_LDFLAGS:
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "MetalKit"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "GameController"
+          - "-framework"
+          - "CoreHaptics"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "CoreMotion"

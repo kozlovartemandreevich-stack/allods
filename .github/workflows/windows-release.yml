@@ -1,0 +1,243 @@
+name: Windows release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vMAJOR.MINOR.PATCH tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      tag: ${{ steps.identity.outputs.tag }}
+      revision: ${{ steps.identity.outputs.revision }}
+      version: ${{ steps.identity.outputs.version }}
+    env:
+      GOOS: windows
+      GOARCH: amd64
+      CGO_ENABLED: '0'
+      GOMAXPROCS: '4'
+      GOFLAGS: -p=2
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate immutable release identity
+        id: identity
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:GITHUB_REF -ne 'refs/heads/main') {
+            throw 'Dispatch this workflow from main with an existing version tag.'
+          }
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Tag must be vMAJOR.MINOR.PATCH.'
+          }
+          $revision = & git rev-parse --verify "refs/tags/$tag^{commit}"
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag does not exist.' }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $eventRevision = & git rev-parse --verify "$($env:GITHUB_SHA)^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $eventRevision -cne $revision) { throw 'Tag moved after its push event.' }
+          }
+          & git merge-base --is-ancestor $revision origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tag must name a commit on origin/main.' }
+          & git checkout --detach $revision
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot select the release commit.' }
+          $version = (Get-Content -LiteralPath cmd/againrom/VERSION -Raw).Trim()
+          if ($tag -cne "v$version") { throw 'Tag differs from cmd/againrom/VERSION.' }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          # A release without a written player-facing CHANGELOG.md section stops here, before the build.
+          & ./scripts/release-notes.ps1 -Version $version -Revision $revision | Out-Null
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Check stamps and build Windows programs
+        shell: pwsh
+        run: |
+          & go test -trimpath -count=1 ./internal/buildinfo ./internal/versionres ./pkg/editorapp
+          if ($LASTEXITCODE -ne 0) { throw 'Version checks failed.' }
+          & go test -trimpath -count=1 ./cmd/againrom -run 'TestEditorMode'
+          if ($LASTEXITCODE -ne 0) { throw 'Editor mode checks failed.' }
+          & bash scripts/build-tools.sh "$env:RUNNER_TEMP/againrom-binaries" ./cmd/againrom ./cmd/starter
+          if ($LASTEXITCODE -ne 0) { throw 'Windows build failed.' }
+      - name: Check the public package boundary
+        shell: pwsh
+        run: |
+          & ./scripts/test-windows-package.ps1 -BinariesDirectory "$env:RUNNER_TEMP/againrom-binaries" -EvidenceDirectory "$env:RUNNER_TEMP/package-check"
+      - name: Package Windows release
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.identity.outputs.tag }}
+          SOURCE_REVISION: ${{ steps.identity.outputs.revision }}
+        run: |
+          & ./scripts/package-windows.ps1 -BinariesDirectory "$env:RUNNER_TEMP/againrom-binaries" -OutputDirectory "$env:RUNNER_TEMP/againrom-package" -Revision $env:SOURCE_REVISION -Tag $env:RELEASE_TAG
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-${{ steps.identity.outputs.tag }}-${{ steps.identity.outputs.revision }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/againrom-package/againrom-${{ steps.identity.outputs.version }}-windows-amd64.zip
+
+  macos:
+    needs: build
+    uses: ./.github/workflows/macos-release.yml
+    with:
+      tag: ${{ needs.build.outputs.tag }}
+
+  linux:
+    needs: build
+    uses: ./.github/workflows/linux-release.yml
+    with:
+      tag: ${{ needs.build.outputs.tag }}
+
+  publish:
+    needs: [build, macos, linux]
+    if: github.repository == 'againrom/againrom-engine'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
+      SOURCE_REVISION: ${{ needs.build.outputs.revision }}
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.build.outputs.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: '*-${{ needs.build.outputs.tag }}-${{ needs.build.outputs.revision }}'
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-assets
+      - name: Publish the verified assets through a draft
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $revision = $env:SOURCE_REVISION
+          $tagRevision = & git rev-parse --verify "refs/tags/$tag^{commit}"
+          if ($LASTEXITCODE -ne 0 -or $tagRevision -cne $revision) { throw 'Release tag changed during the build.' }
+          & git merge-base --is-ancestor $revision origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release commit is no longer on origin/main.' }
+          $assets = "$env:RUNNER_TEMP/release-assets"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $expected = @()
+          foreach ($platform in @('windows-amd64', 'macos-amd64', 'macos-arm64')) {
+            $name = "againrom-$($env:RELEASE_VERSION)-$platform.zip"
+            $zip = Join-Path $assets $name
+            $expected += @($name)
+            $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+            try {
+              $entry = $archive.GetEntry('againrom/BUILD-INFO.json')
+              $reader = [IO.StreamReader]::new($entry.Open())
+              try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            } finally { $archive.Dispose() }
+            $target = $platform.Replace('macos-', 'darwin/').Replace('windows-', 'windows/')
+            if ($manifest.revision -cne $revision -or $manifest.tag -cne $tag -or $manifest.version -cne $env:RELEASE_VERSION -or $manifest.target -cne $target) {
+              throw 'Downloaded manifest differs from the selected release.'
+            }
+          }
+          $linux = Get-Content -LiteralPath (Join-Path $assets 'LINUX-RELEASE.json') -Raw | ConvertFrom-Json
+          $manifest = $linux.manifest
+          if ($manifest.revision -cne $revision -or $manifest.tag -cne $tag -or $manifest.version -cne $env:RELEASE_VERSION -or $manifest.target -cne 'linux/amd64') {
+            throw 'Linux receipt differs from the selected release.'
+          }
+          $linuxNames = @("againrom-$($env:RELEASE_VERSION)-linux-x86_64.tar.gz", "againrom-$($env:RELEASE_VERSION)-linux-x86_64.AppImage")
+          if (@($linux.sha256.PSObject.Properties).Count -ne 2) { throw 'Linux receipt must name exactly two assets.' }
+          foreach ($name in $linuxNames) {
+            $hash = $linux.sha256.PSObject.Properties[$name].Value
+            if ($hash -cnotmatch '^[0-9a-f]{64}$' -or (Get-FileHash -LiteralPath (Join-Path $assets $name)).Hash.ToLowerInvariant() -cne $hash) {
+              throw 'Linux asset bytes differ from the verified receipt.'
+            }
+            $expected += @($name)
+          }
+          $title = "Againrom $($env:RELEASE_VERSION)"
+          $notes = (& ./scripts/release-notes.ps1 -Version $env:RELEASE_VERSION -Revision $revision) -join "`n"
+          # The tag endpoint never returns a draft, so releases are found by
+          # listing them; more than one release naming the tag is preserved.
+          $query = ".[] | select(.tag_name == `"$tag`") | tojson"
+          $found = @(& gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq $query)
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot list releases.' }
+          if ($found.Count -gt 1) { throw 'More than one release names this tag; preserve them for inspection.' }
+          if ($found.Count -eq 0) {
+            # The release list lags a new draft, so the draft is taken from
+            # the create response and handled by id from here on.
+            $requestPath = "$env:RUNNER_TEMP/release-request.json"
+            $request = @{ tag_name = $tag; target_commitish = $revision; name = $title; body = $notes; draft = $true } | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($requestPath, $request, [Text.UTF8Encoding]::new($false))
+            $found = @(& gh api -X POST "repos/$env:GITHUB_REPOSITORY/releases" --input $requestPath --jq tojson)
+            if ($LASTEXITCODE -ne 0 -or $found.Count -ne 1) { throw 'Cannot create the release draft.' }
+          }
+          $release = $found[0] | ConvertFrom-Json
+          if ($release.target_commitish -cne $revision -or $release.name -cne $title -or $release.body -cne $notes) {
+            throw 'Existing release identity or notes conflict; preserve it for inspection.'
+          }
+          $existingDirectory = "$env:RUNNER_TEMP/existing-assets"
+          foreach ($asset in $release.assets) {
+            if ($asset.name -cnotin $expected) { throw 'Existing release has unknown assets; preserve them for inspection.' }
+            $existing = Join-Path $existingDirectory $asset.name
+            & gh release download $tag --pattern $asset.name --dir $existingDirectory
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify existing release asset bytes.' }
+            if ((Get-FileHash -LiteralPath $existing).Hash -cne (Get-FileHash -LiteralPath (Join-Path $assets $asset.name)).Hash) {
+              throw 'Existing release asset bytes conflict; do not overwrite them.'
+            }
+          }
+          $missing = @($expected | Where-Object { $_ -cnotin @($release.assets.name) })
+          if (-not $release.draft) {
+            if ($missing.Count -ne 0) { throw 'Published release is incomplete; preserve it for inspection.' }
+            Write-Output 'Published release already has the exact verified assets.'
+          } else {
+            foreach ($file in $missing) {
+              & gh api -X POST "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$($release.id)/assets?name=$file" -H 'Content-Type: application/octet-stream' --input (Join-Path $assets $file) --silent
+              if ($LASTEXITCODE -ne 0) { throw 'Asset upload failed; leave the release as a draft.' }
+            }
+            & gh api -X PATCH "repos/$env:GITHUB_REPOSITORY/releases/$($release.id)" -F draft=false -f make_latest=true --silent
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot publish the verified draft.' }
+          }
+
+  announce:
+    needs: [build, publish]
+    if: github.repository == 'againrom/againrom-engine'
+    runs-on: windows-2022
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.build.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.build.outputs.revision }}
+          persist-credentials: false
+      - name: Announce the published release in Discord
+        shell: pwsh
+        env:
+          DISCORD_RELEASE_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./scripts/announce-release.ps1 -Version $env:RELEASE_VERSION -Link "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$env:RELEASE_TAG"

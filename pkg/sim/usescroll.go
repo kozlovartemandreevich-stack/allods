@@ -1,0 +1,547 @@
+package sim
+
+import (
+	"cmp"
+	"slices"
+	"sort"
+
+	"againrom/pkg/rules"
+	"againrom/pkg/shopstock"
+)
+
+// ScrollCast owns a detached single item from admission until release or refund.
+// Armed UI state owns no item. The original slot and complete instance survive
+// native saves; no learned-spell bit or mana balance substitutes for the item.
+type ScrollCast struct {
+	Caster, Target  EntityID
+	X, Y            int32
+	Index           uint16
+	AtCell, Started bool
+	// Queued marks a scroll that waits as the caster's next order behind the
+	// cast in progress. It sorts after the caster's other record and owns
+	// no order until the cast and its recovery end.
+	Queued bool
+	// FanPrepared marks a Prismatic Spray scroll whose ray fan was already
+	// selected and queued at admission, before wind-up (MAGIC-487, R2-ENGINE-2236).
+	FanPrepared bool `json:",omitempty"`
+	Remaining   uint8
+	Item        ItemInstance
+	Reservation uint64
+}
+
+func (w *World) ScrollCasts() []ScrollCast {
+	out := append([]ScrollCast(nil), w.scrollCasts...)
+	for i := range out {
+		out[i].Item = out[i].Item.Clone()
+	}
+	return out
+}
+
+// BookScroll is one carried scroll as the book lists it: its spell, its pack
+// cell and the item.
+type BookScroll struct {
+	Spell uint16
+	Index int
+	Item  ItemInstance
+}
+
+// BookScrolls is the first carried scroll of each spell, in pack order, for a
+// World whose book lists scrolls; otherwise nothing. The cell a scroll fills
+// is its spell's.
+func (w *World) BookScrolls(id EntityID) []BookScroll {
+	i := indexOfEntity(w.entities, id)
+	if !w.game.bookListsScrolls || i < 0 {
+		return nil
+	}
+	var out []BookScroll
+	for index, st := range w.carried[i] {
+		if st.Kind != 4 {
+			continue
+		}
+		item := st.Instance()
+		spell, _, ok := ScrollSpell(item)
+		if ok && !slices.ContainsFunc(out, func(b BookScroll) bool { return b.Spell == spell }) {
+			out = append(out, BookScroll{Spell: spell, Index: index, Item: item})
+		}
+	}
+	return out
+}
+
+// scrollIndex is the caster's scroll cast in progress; a queued scroll is not
+// one.
+func (w *World) scrollIndex(id EntityID) (int, bool) {
+	i := sort.Search(len(w.scrollCasts), func(i int) bool { return w.scrollCasts[i].Caster >= id })
+	return i, i < len(w.scrollCasts) && w.scrollCasts[i].Caster == id && !w.scrollCasts[i].Queued
+}
+
+// queuedScrollIndex is the caster's waiting scroll, which follows its scroll
+// in progress.
+func (w *World) queuedScrollIndex(id EntityID) (int, bool) {
+	i := sort.Search(len(w.scrollCasts), func(i int) bool { return w.scrollCasts[i].Caster >= id })
+	for ; i < len(w.scrollCasts) && w.scrollCasts[i].Caster == id; i++ {
+		if w.scrollCasts[i].Queued {
+			return i, true
+		}
+	}
+	return i, false
+}
+
+// scrollOrder sorts scroll casts by caster, a caster's queued scroll last.
+func scrollOrder(a, b ScrollCast) int {
+	if c := cmp.Compare(a.Caster, b.Caster); c != 0 {
+		return c
+	}
+	if a.Queued != b.Queued {
+		if a.Queued {
+			return 1
+		}
+		return -1
+	}
+	return 0
+}
+
+// ScrollPower is an item power word as the signed word (Spray count, Poison,
+// durations) and as its low byte (reach, other figures).
+type ScrollPower struct{ Signed, Byte int32 }
+
+func scrollPowerOf(word uint16) ScrollPower {
+	return ScrollPower{Signed: int32(int16(word)), Byte: int32(uint8(word))}
+}
+
+func scrollKind(item ItemInstance) bool {
+	return item.Kind == 4 && item.Code>>8&15 == 14 && item.Price >= 0 && len(item.Effects) <= 64
+}
+
+func ScrollSpell(item ItemInstance) (uint16, ScrollPower, bool) {
+	if !scrollKind(item) || len(item.Effects) == 0 || item.Effects[0].Kind != 41 {
+		return 0, ScrollPower{}, false
+	}
+	e := item.Effects[0]
+	id := uint16(uint8(shopstock.OperandLow(e.Operand)))
+	return id, scrollPowerOf(shopstock.OperandHigh(e.Operand)), id != 0
+}
+
+func (w *World) beginScroll(ci, index int, target EntityID, x, y int32, atCell bool) bool {
+	if ci < 0 || ci >= len(w.entities) || index < 0 || index >= len(w.carried[ci]) || index > 65535 {
+		return false
+	}
+	e := w.entities[ci]
+	r := castRequest{issuer: castScroll, caster: ci, aim: castAim{target: target, x: x, y: y, atCell: atCell}}
+	if !e.Living() || e.OffMap || w.stoneCursed(ci) || w.motionActive(e.ID) {
+		return false
+	}
+	_, waiting := w.queuedScrollIndex(e.ID)
+	queued := w.castOwned(r) || waiting
+	if !w.sourceMutationReady(ci) {
+		return false
+	}
+	item := w.carried[ci][index].Instance()
+	// ITEM-259, AI-617, R2-ENGINE-2259: the scroll arm takes one unit from the
+	// pack before testing the first effect; an empty list or another first kind
+	// ends the arm with no cast started and no code returning the taken unit.
+	if !scrollKind(item) {
+		return false
+	}
+	if len(item.Effects) == 0 || item.Effects[0].Kind != 41 {
+		w.consumeCarriedUnit(ci, index)
+		return false
+	}
+	id, _, ok := ScrollSpell(item)
+	r.spell = uint32(id)
+	rule, found := w.findSpell(uint32(id))
+	if !ok || !found || !spellApplicable(rule) {
+		return false
+	}
+	if atCell {
+		// TargetsUnit is the installed target parameter, not area shape.
+		if rule.TargetsUnit {
+			return false
+		}
+		if _, ok := cellIndexIn(w.bounds, x, y); !ok {
+			return false
+		}
+	} else {
+		ti := indexOfEntity(w.entities, target)
+		if ti < 0 || !spellTargetable(w.entities[ti], rule) || prismaticBodyPrimary(w.entities[ti], rule) || w.entities[ti].OffMap {
+			return false
+		}
+		x, y = w.entities[ti].X, w.entities[ti].Y
+	}
+	live := w
+	if w.savedObjects != nil {
+		n := w.sourceMutationCopy(ci)
+		w = &n
+	}
+	var reservation uint64
+	if item.ObjectID != 0 {
+		before := w.beginLoadMutation(ci)
+		taken, ok := w.takeCarriedObject(ci, index, false)
+		if !ok || !w.finishLoadMutation(ci, before) {
+			return false
+		}
+		var err error
+		reservation, err = w.savedObjects.ReserveExternal(taken.ObjectID)
+		if err != nil {
+			return false
+		}
+		item = taken.Instance()
+	} else if !w.consumeCarriedUnit(ci, index) {
+		return false
+	}
+	c := ScrollCast{Caster: e.ID, Target: target, X: x, Y: y, AtCell: atCell, Index: uint16(index), Item: item.Clone(), Reservation: reservation, Queued: queued}
+	if atCell {
+		c.Target = 0
+	}
+	k := sort.Search(len(w.scrollCasts), func(i int) bool { return w.scrollCasts[i].Caster >= e.ID })
+	if queued {
+		// A third scroll replaces the waiting one and returns its item.
+		if old, ok := w.queuedScrollIndex(e.ID); ok && !w.refundScroll(ci, old) {
+			return false
+		}
+		k = sort.Search(len(w.scrollCasts), func(i int) bool { return w.scrollCasts[i].Caster > e.ID })
+	} else {
+		w.armScroll(ci, r, c, rule)
+	}
+	w.scrollCasts = append(w.scrollCasts, ScrollCast{})
+	copy(w.scrollCasts[k+1:], w.scrollCasts[k:])
+	w.scrollCasts[k] = c
+	if !w.savedMutationValid() {
+		return false
+	}
+	if w != live {
+		*live = *w
+	}
+	return true
+}
+
+// armScroll gives the caster the order a scroll cast runs under: a pending
+// scroll behind a loaded strike, otherwise a clean slate, and the walk into
+// reach or the stand. It is the start of a scroll used at once and of a queued
+// scroll whose turn came.
+func (w *World) armScroll(ci int, r castRequest, c ScrollCast, rule SpellRule) {
+	progress := w.pendingLogicalProgress(ci)
+	if w.castStrikeWaits(r, "") {
+		w.entities[ci].releaseBetweenCycles(PendingScroll)
+		w.entities[ci].PendingOrder = PendingOrder{Kind: PendingScroll, RowAdmitted: progress == 0}
+	} else {
+		w.entities[ci].clearAttack()
+	}
+	w.clearOrder(ci)
+	// A caster out of reach walks into it through the builder a book cast's
+	// approach uses; a caster in reach gets no move order (it stands and casts).
+	if _, power, _ := ScrollSpell(c.Item); !w.scrollInReach(w.entities[ci], c, spellRangeOf(w.rules, rule, power.Byte, rangeCast)) {
+		w.armCastApproach(ci, &bookCast{Retained: true, X: c.X, Y: c.Y}, 0, false)
+	} else {
+		w.commandGroup([]int{ci}, orderNone, cell{})
+	}
+}
+
+func (w *World) cancelScroll(ci int) bool {
+	k, ok := w.scrollIndex(w.entities[ci].ID)
+	if !ok {
+		return true
+	}
+	return w.cancelScrollAt(ci, k)
+}
+
+func (w *World) cancelScrollAt(ci, k int) bool {
+	if !w.sourceMutationReady(ci) || !w.hasActorContainer(ci) {
+		return false
+	}
+	if w.savedObjects != nil || w.entities[ci].ActorLoad.Source.Class != 0 {
+		n := w.sourceMutationCopy(ci)
+		if !n.refundScroll(ci, k) || !n.savedMutationValid() {
+			return false
+		}
+		*w = n
+		return true
+	}
+	return w.refundScroll(ci, k)
+}
+
+func (w *World) refundScroll(ci, k int) bool {
+	c := w.scrollCasts[k]
+	if c.FanPrepared {
+		if !w.retireSessionObject(c.Item, c.Reservation) {
+			return false
+		}
+		w.scrollCasts = append(w.scrollCasts[:k], w.scrollCasts[k+1:]...)
+		w.clearOrder(ci)
+		if w.entities[ci].PendingOrder.Kind == PendingScroll {
+			w.entities[ci].PendingOrder = PendingOrder{}
+		}
+		return true
+	}
+	before := w.beginLoadMutation(ci)
+	w.scrollCasts = append(w.scrollCasts[:k], w.scrollCasts[k+1:]...)
+	i := min(int(c.Index), len(w.carried[ci]))
+	if c.Item.ObjectID != 0 {
+		row := w.savedObjects.item(c.Item.ObjectID)
+		if row == nil || !w.savedObjects.HasRoot(row.ID, SavedObjectOwner{Kind: SavedOwnerSession, SessionHandle: c.Reservation}) {
+			return false
+		}
+		if _, err := w.savedObjects.ImportExternal(c.Reservation, StackItem(c.Item, 1)); err != nil {
+			return false
+		}
+		var merge SavedObjectID
+		if i < len(w.carried[ci]) && w.carried[ci][i].Count < 65535 {
+			merge = w.carried[ci][i].ObjectID
+		}
+		if !w.putCarriedObjectAt(ci, StackItem(c.Item, 1), i, merge) {
+			return false
+		}
+	} else if i < len(w.carried[ci]) && w.carried[ci][i].ObjectID == 0 && ItemEqual(w.carried[ci][i].Instance(), c.Item) && w.carried[ci][i].Price == c.Item.Price && w.carried[ci][i].Count < 65535 {
+		w.carried[ci][i].Count++
+	} else {
+		w.carried[ci] = append(w.carried[ci], ItemStack{})
+		copy(w.carried[ci][i+1:], w.carried[ci][i:])
+		w.carried[ci][i] = StackItem(c.Item, 1)
+	}
+	if !w.finishLoadMutation(ci, before) {
+		return false
+	}
+	if c.Queued {
+		// A waiting scroll owns no order: the cast in progress keeps its own.
+		return true
+	}
+	w.clearOrder(ci)
+	if w.entities[ci].PendingOrder.Kind == PendingScroll {
+		w.entities[ci].PendingOrder = PendingOrder{}
+	}
+	return true
+}
+
+func (w *World) stepScrollCasts(obs *castObs, interrupted map[EntityID]bool) map[EntityID]bool {
+	var released map[EntityID]bool
+	for k := 0; k < len(w.scrollCasts); {
+		c := &w.scrollCasts[k]
+		if interrupted[c.Caster] {
+			k++
+			continue
+		}
+		ci := indexOfEntity(w.entities, c.Caster)
+		if ci < 0 {
+			if !w.retireSessionObject(c.Item, c.Reservation) {
+				k++
+				continue
+			}
+			w.scrollCasts = append(w.scrollCasts[:k], w.scrollCasts[k+1:]...)
+			continue
+		}
+		id, power, _ := ScrollSpell(c.Item)
+		rule, exists := w.findSpell(uint32(id))
+		if !exists || !w.entities[ci].Living() || w.entities[ci].OffMap {
+			if !w.cancelScrollAt(ci, k) {
+				k++
+			}
+			continue
+		}
+		if !c.AtCell && !c.FanPrepared {
+			ti := indexOfEntity(w.entities, c.Target)
+			if ti < 0 || !spellTargetable(w.entities[ti], rule) || prismaticBodyPrimary(w.entities[ti], rule) || w.entities[ti].OffMap {
+				if !w.cancelScrollAt(ci, k) {
+					k++
+				}
+				continue
+			}
+			c.X, c.Y = w.entities[ti].X, w.entities[ti].Y
+		}
+		if c.Queued {
+			// The waiting scroll starts once the cast in progress and its
+			// recovery have ended.
+			if !w.castHolds(ci, waitCastAction) && !w.admission(ci).waits(executeCast) {
+				w.armScroll(ci, castRequest{issuer: castScroll, caster: ci}, *c, rule)
+				c.Queued = false
+			}
+			k++
+			continue
+		}
+		e := &w.entities[ci]
+		if e.PendingOrder.Kind == PendingScroll {
+			if !w.pendingOrderReady(ci) {
+				k++
+				continue
+			}
+			if !e.PendingOrder.RowAdmitted {
+				e.PendingOrder.RowAdmitted = true
+				k++
+				continue
+			}
+			if w.admission(ci).waits(executeCast) {
+				k++
+				continue
+			}
+			e.clearActiveAttack()
+			e.PendingOrder = PendingOrder{}
+			e.Retreat = RetreatContinuation{}
+		}
+		if w.admission(ci).waits(executeCast) {
+			k++
+			continue
+		}
+		if !c.Started {
+			if !w.scrollInReach(*e, *c, spellRangeOf(w.rules, rule, power.Byte, rangeCast)) {
+				if !e.HasTarget {
+					// A prior search gave up. Preserve the item on this authored
+					// failure boundary rather than inventing original destruction.
+					if c.Remaining != 0 {
+						if !w.cancelScrollAt(ci, k) {
+							k++
+						}
+						continue
+					}
+					c.Remaining = 1
+				}
+				if !e.HasTarget || e.TargetX != c.X || e.TargetY != c.Y {
+					w.routes[ci] = nil
+					e.TargetX, e.TargetY, e.HasTarget = c.X, c.Y, true
+				}
+				k++
+				continue
+			}
+			if e.Transit != 0 || w.orderState(e).recoveryWaiting() {
+				k++
+				continue
+			}
+			// The walk ends as the book cast's does: the member stands.
+			w.standCaster(ci)
+			e = &w.entities[ci]
+			c.Started, c.Remaining = true, castWindupTicks(*e)
+			if c.AtCell && w.presentedAtAdmission(rule) {
+				obs.recordAdmission(w, ci, 0, true, rule, c.X, c.Y)
+			}
+			atCell := c.AtCell || indexOfEntity(w.entities, c.Target) < 0
+			w.turnToCastAim(ci, c.Target, atCell, c.X, c.Y)
+			w.startSpellAction(ci, castScrollStarted)
+			k++
+			continue
+		}
+		if e.Turning() {
+			k++
+			continue
+		}
+		if c.Remaining == castWindupTicks(*e) {
+			w.startSpellAction(ci, castScrollWindup)
+			if !c.FanPrepared && spellArmOf(rule.arm()).prismatic && rule.Delivery == 2 && !c.AtCell {
+				if ti := indexOfEntity(w.entities, c.Target); ti >= 0 {
+					w.castStartHiding(e.ID, c.Target, false)
+					w.admitPrismaticFan(ci, ti, rule, power.Signed, true)
+					c.FanPrepared = true
+				}
+			}
+		}
+		if c.Remaining > 0 {
+			c.Remaining--
+		}
+		if c.Remaining > 0 {
+			k++
+			continue
+		}
+		state := *c
+		if !w.retireSessionObject(state.Item, state.Reservation) {
+			// A failed reservation transaction has not completed the cast.
+			// Keep a valid retry phase without running effect callbacks.
+			c.Remaining = 1
+			k++
+			continue
+		}
+		// Commit before effect callbacks: damage/Control Spirit can change
+		// actor storage. An ineffective completed cast still consumes its item.
+		w.scrollCasts = append(w.scrollCasts[:k], w.scrollCasts[k+1:]...)
+		w.releaseScroll(ci, state, rule, power.Signed, obs)
+		ci = indexOfEntity(w.entities, state.Caster)
+		if ci >= 0 && w.entities[ci].Alive() {
+			w.entities[ci].CastWait = uint8(w.castRecoveryTicks(ci, originScroll, rule))
+		}
+		if released == nil {
+			released = make(map[EntityID]bool)
+		}
+		released[state.Caster] = true
+	}
+	return released
+}
+
+func (w *World) releaseScroll(ci int, c ScrollCast, rule SpellRule, power int32, obs *castObs) {
+	rule.itemCast = true
+	a := w.entities[ci]
+	w.castStartHiding(a.ID, c.Target, c.AtCell)
+	arm := spellArmOf(rule.arm())
+	if c.AtCell {
+		applied := false
+		if arm.teleport {
+			applied = true
+			if !w.presentedAtAdmission(rule) {
+				obs.recordAt(w, ci, rule, c.X, c.Y)
+			}
+			if w.attachFootprint(ci, c.X, c.Y) {
+				w.moveActorCell(ci, c.X, c.Y)
+				w.invalidateActorMotion(w.entities[ci].ID, "native teleport supersedes original movement")
+				w.entities[ci].clearStride()
+				w.syncFootprint(ci)
+				obs.recordRelocation(w.entities[ci], a.X, a.Y)
+			}
+		} else if rule.Area {
+			applied = w.landAreaFacing(rule, uint16(power), a.ID, true, a.X, a.Y, c.X, c.Y, a.Facing, true, obs)
+		}
+		if applied {
+			w.markSpellEffect(ci, rule.ID)
+			if !arm.teleport {
+				obs.recordAt(w, ci, rule, c.X, c.Y)
+			}
+		}
+		return
+	}
+	if arm.prismatic && c.FanPrepared {
+		w.markSpellEffect(ci, rule.ID)
+		return
+	}
+	ti := indexOfEntity(w.entities, c.Target)
+	if ti < 0 {
+		return
+	}
+	var victims []CellPoint
+	applied := false
+	if arm.prismatic {
+		victims = w.applyPrismaticItem(ci, ti, rule, power, true)
+		applied = len(victims) != 0
+	} else if rule.Area {
+		ax, ay := unitAimCell(&w.entities[ti])
+		applied = w.landAreaAimed(areaAim{Target: c.Target, Has: true}, rule, uint16(power), a.ID, true, a.X, a.Y, ax, ay, a.Facing, true, obs)
+	} else if arm.controlSpirit {
+		// The arm finds its corpse by the target's cell and never reads the
+		// target object (MAGIC-251).
+		if corpse := w.controlSpiritCorpseAt(w.entities[ti].X, w.entities[ti].Y); corpse >= 0 &&
+			w.pointEffectRefusal(ci, corpse, rule, power) == "" {
+			applied = w.ordinaryEffect(ci, corpse, rule, power)
+		}
+	} else if w.pointEffectRefusal(ci, ti, rule, power) == "" {
+		applied = w.ordinaryEffect(ci, ti, rule, power)
+	}
+	ci, ti = indexOfEntity(w.entities, a.ID), indexOfEntity(w.entities, c.Target)
+	if applied && ci >= 0 {
+		w.markSpellEffect(ci, rule.ID)
+		if ti >= 0 {
+			if rule.Delivery != 2 {
+				w.markSpellEffect(ti, rule.ID)
+			}
+			obs.recordFrom(w, ci, ti, rule, false, a.X, a.Y)
+		}
+		obs.recordVictims(victims)
+	}
+}
+
+// scrollInReach is the reach gate of a scroll cast: the unit gate of
+// withinCastReach for a unit target, the whole-cell maximum axis to a cell.
+func (w *World) scrollInReach(caster Entity, c ScrollCast, reach int64) bool {
+	if !c.AtCell {
+		if ti := indexOfEntity(w.entities, c.Target); ti >= 0 {
+			return w.withinCastReach(&caster, &w.entities[ti], reach, reachChoice)
+		}
+	}
+	return cellOf(&caster).chebyshevTo(cell{x: c.X, y: c.Y}) <= reach
+}
+
+// ScrollCharacteristics reads the power byte for every figure (TEXT-117).
+func ScrollCharacteristics(game rules.SpellGame, r Rules, rule SpellRule, power ScrollPower) SpellCharacteristics {
+	return SpellCharacteristicsAtPower(game, r, rule, power.Byte)
+}

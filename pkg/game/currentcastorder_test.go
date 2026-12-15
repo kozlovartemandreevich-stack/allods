@@ -1,0 +1,369 @@
+package game
+
+import (
+	"bytes"
+	"encoding/binary"
+	"testing"
+
+	"againrom/pkg/data"
+	"againrom/pkg/formats/sav"
+	"againrom/pkg/mapload"
+	"againrom/pkg/sim"
+)
+
+// castOrderFront opens the fixture mission with a mage (1) who knows Heal (6)
+// and an area row (3), and a wounded ally (2) two cells east.
+func castOrderFront(t *testing.T) *FrontEnd {
+	t.Helper()
+	f := currentPoolFixtureFront(t, 91, 92)
+	if err := f.App("cast order flag").OpenMission(f.MissionOpener(10)); err != nil {
+		t.Fatal(err)
+	}
+	spells := make(dbCollection, 7)
+	for i := 1; i < len(spells); i++ {
+		spells[i] = dbEntry{name: "synthetic spell", params: make([]int32, 19)}
+	}
+	heal, area := spells[6].params, spells[3].params
+	heal[1], heal[2], heal[4], heal[6], heal[8], heal[16], heal[17] = 5, 1, 1, 8, 1, 10, 20
+	area[1], area[2], area[6], area[8], area[9], area[11], area[16], area[17] = 5, 1, 8, 4, 2, 15, 4, 4
+	f.Table.Spells = spells
+	rules := mapload.SpellRules(f.Table)
+	actors := []sim.Entity{
+		{ID: 1, X: 10, Y: 10, HP: 100, MaxHP: 100, Mind: 60, Mana: 900, MaxMana: 900,
+			KnownSpells: 1<<6 | 1<<3, ScanRange: 19, AttackCharge: 4, AttackRelax: 2},
+		{ID: 2, X: 12, Y: 10, HP: 40, MaxHP: 100},
+	}
+	for i := range actors {
+		actors[i].Owner, actors[i].TokenSize, actors[i].TypeID, actors[i].Speed = 1, 1, 1, 10
+		actors[i].HealthRegenPeriod, actors[i].ManaRegenPeriod, actors[i].Capacity = 1, 1, data.UnitCapacity()
+	}
+	w, err := sim.NewSpelledWorld(1, f.live.world.Bounds(), sim.ModeCanonical, nil, actors, nil, rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.live.world, f.live.mission.state.World = insertFixtureRuntimeIDs(w), w
+	return f
+}
+
+func castOrderHP(w *sim.World, id sim.EntityID) int32 {
+	for _, e := range w.Entities() {
+		if e.ID == id {
+			return e.HP
+		}
+	}
+	return 0
+}
+
+func TestCurrentSAVFireBallAimedAtMovingUnit(t *testing.T) {
+	f := castOrderFront(t)
+	const fireBall = 2
+	p := f.Table.Spells.(dbCollection)[fireBall].params
+	p[1], p[2], p[5], p[6], p[7] = 5, 1, 2, 20, 16
+	p[8], p[9], p[16], p[17] = 3, 1, 5, 5
+	actors := f.live.world.Entities()
+	actors[0].KnownSpells, actors[0].Mana, actors[0].ManaRegenPeriod = 1<<fireBall, 5, 0
+	actors[1].HP = actors[1].MaxHP
+	live, err := sim.NewSpelledWorld(1, f.live.world.Bounds(), sim.ModeCanonical, nil, actors, nil, mapload.SpellRules(f.Table))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.live.world, f.live.mission.state.World = insertFixtureRuntimeIDs(live), live
+	sim.Step(live, []sim.Command{sim.MoveTo(2, sim.CellPoint{X: 27, Y: 10})})
+	sim.Step(live, []sim.Command{sim.Cast(1, 2, fireBall)})
+	for step := 0; step < 64 && live.PendingSpellDeliveries() == 0; step++ {
+		sim.Step(live, nil)
+	}
+	sim.Step(live, nil)
+	rows := live.NativeSpellDeliverySaveStates()
+	if len(rows) != 1 || rows[0].Area.Spell != fireBall || rows[0].Released || rows[0].Remaining == 0 {
+		t.Fatal("expected one Fire Ball in flight", rows)
+	}
+	aimX, aimY := int32(byte(rows[0].Area.Key)), int32(rows[0].Area.Key>>8)
+	raw, _, _ := saveCurrentEffect(t, f)
+	cold := openCurrentEffectSave(t, f, raw).live.world
+	for range int(rows[0].Remaining) + 1 {
+		sim.Step(live, nil)
+		sim.Step(cold, nil)
+	}
+	for _, w := range []*sim.World{live, cold} {
+		target, ok := w.Entity(2)
+		if !ok || target.X <= aimX+1 || target.HP != actors[1].HP {
+			t.Fatalf("target did not escape the blast at (%d,%d): position (%d,%d), HP %d", aimX, aimY, target.X, target.Y, target.HP)
+		}
+		bursts := 0
+		for _, p := range w.SavedProjectiles().Items {
+			if p.Picture == 13 {
+				bursts++
+				if p.X != aimX*256+128 || p.Y != aimY*256+128 {
+					t.Fatalf("burst at (%d,%d), want centre of (%d,%d)", p.X, p.Y, aimX, aimY)
+				}
+			}
+		}
+		if bursts != 1 {
+			t.Fatalf("got %d Fire Ball bursts, want one", bursts)
+		}
+	}
+	if live.Hash() != cold.Hash() {
+		t.Fatalf("post-impact World.Hash live=%016x loaded=%016x", live.Hash(), cold.Hash())
+	}
+	t.Logf("SAV bytes=%d, impact=(%d,%d), post-impact hashes %016x / %016x", len(raw), aimX, aimY, live.Hash(), cold.Hash())
+}
+
+// A victim saved between cells keeps its sub-cell position: SAVE writes it
+// into the actor's Position block from the step it is paying, a cold LOAD
+// restores that step, which the pursuer's picker reads, and the two worlds
+// run on alike.
+func TestASaveCarriesAWalkingVictimsSubCellPosition(t *testing.T) {
+	f := castOrderFront(t)
+	live := f.live.world
+	sim.Step(live, []sim.Command{sim.MoveTo(2, sim.CellPoint{X: 27, Y: 10})})
+	sim.Step(live, []sim.Command{sim.Attack(1, 2)})
+	var v sim.Entity
+	for step := 0; ; step++ {
+		v, _ = live.Entity(2)
+		if v.Stride.Present && v.Stride.StepY == 0 && v.Transit > 0 && v.Transit < v.TransitTotal-1 {
+			break
+		}
+		if step == 64 {
+			t.Fatalf("the victim never stood between cells: %+v", v)
+		}
+		sim.Step(live, nil)
+	}
+	// An east step adds its stride to the start centre once per paid tick.
+	fineX := v.Stride.FromX*256 + 0x80 + int32(v.TransitTotal-v.Transit)*int32(v.Stride.StepX)
+	if fineX&255 == 0x80 || fineX>>8 != v.X {
+		t.Fatalf("the fixture's victim stands at fine x %#x in cell %d", fineX, v.X)
+	}
+	raw, doc, actions := saveCurrentEffect(t, f)
+	record := castOrderRecord(t, doc, actions, 2)
+	block, err := savedMotionRaw(&record, "Block12", 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if block[0] != byte(v.X) || block[1] != byte(v.Y) || block[4] != byte(fineX) || block[5] != 0x80 {
+		t.Fatalf("SAV Position %x, want cell (%d,%d) and sub-cell (%#x,0x80)", block[:6], v.X, v.Y, byte(fineX))
+	}
+	cold := openCurrentEffectSave(t, f, raw).live.world
+	if cold.Hash() != live.Hash() {
+		t.Fatalf("cold LOAD World.Hash %016x, saved world %016x", cold.Hash(), live.Hash())
+	}
+	if got, _ := cold.Entity(2); got.Stride != v.Stride || got.Transit != v.Transit || got.TransitTotal != v.TransitTotal {
+		t.Fatalf("loaded victim step %+v %d/%d, want %+v %d/%d", got.Stride, got.Transit, got.TransitTotal, v.Stride, v.Transit, v.TransitTotal)
+	}
+	for tick := 1; tick <= 24; tick++ {
+		sim.Step(live, nil)
+		sim.Step(cold, nil)
+		if cold.Hash() != live.Hash() {
+			t.Fatalf("the loaded pursuit diverged at tick %d", tick)
+		}
+	}
+}
+
+func castOrderRecord(t *testing.T, doc sav.DocumentData, a *currentActionData, id sim.EntityID) sav.DocumentRecordData {
+	t.Helper()
+	for _, b := range a.Bindings {
+		if !b.Structure && !b.Missing && b.ID == id && b.Object != 0 && int(b.Object) <= len(doc.Objects) {
+			return doc.Objects[b.Object-1]
+		}
+	}
+	t.Fatalf("actor %d has no SAV object", id)
+	return sav.DocumentRecordData{}
+}
+
+// A SAV written while a book cast charges restores that cast in the original:
+// progress 2 selects action 0xd or 0xe from order byte +0x5c (AI-RETREAT-272),
+// 1 at a unit and 0 at a cell (DIV-1491). Cold LOAD then lands it unchanged.
+func TestCurrentCastOrderCarriesItsUnitCastFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		cast          sim.Command
+		action        uint32
+		pending, flag byte
+		landed        func(hpBefore int32, after *sim.World) bool
+	}{
+		// Heal's smallest roll is 10; regeneration never adds that in one tick.
+		{"unit", sim.Cast(1, 2, 6), 0xd, 8, 1, func(hpBefore int32, after *sim.World) bool {
+			return hpBefore+10 <= castOrderHP(after, 2)
+		}},
+		{"cell", sim.CastAt(1, 3, sim.CellPoint{X: 14, Y: 10}), 0xe, 9, 0, func(_ int32, after *sim.World) bool {
+			return len(after.CellEffects()) != 0
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := castOrderFront(t)
+			w := f.live.world
+			sim.Step(w, []sim.Command{tc.cast})
+			for tick := 0; tick < 16 && (len(w.Actions().Books) != 1 || w.Actions().Books[0].Phase != 1); tick++ {
+				sim.Step(w, nil)
+			}
+			if books := w.Actions().Books; len(books) != 1 || books[0].Phase != 1 || books[0].Remaining == 0 {
+				t.Fatalf("player cast did not reach its charge: %+v", books)
+			}
+			raw, doc, a := saveCurrentEffect(t, f)
+			r := castOrderRecord(t, doc, a, 1)
+			spells, _ := savedObjectRefs(&r, "Spells")
+			spell := uint16(6)
+			if tc.flag == 0 {
+				spell = 3
+			}
+			if spell == 0 || int(spell) > len(spells) || spells[spell-1] == 0 {
+				t.Fatal("current cast lacks exact sparse-book Spell node")
+			}
+			selected := savedRecordValueForTest(t, doc.Objects[spells[spell-1]-1], "This")
+			if got := savedRecordValueForTest(t, r, "U44"); got == 0 || got != selected {
+				t.Fatalf("admitted current book selection U44=%#x, current Spell%d key%#x", got, spell, selected)
+			}
+			order := savedRecordRawForTest(t, r, "U158")
+			target := uint32(0)
+			if tc.flag == 1 {
+				target = savedRecordValueForTest(t, castOrderRecord(t, doc, a, 2), "Identity")
+			}
+			if got := binary.LittleEndian.Uint32(savedRecordRawForTest(t, r, "U54")); got != tc.action || order[8] != tc.pending || order[9] != 2 ||
+				binary.LittleEndian.Uint32(order[0x28:]) != target {
+				t.Fatalf("cast wire action %#x order %#x/%d target %#x", got, order[8], order[9], binary.LittleEndian.Uint32(order[0x28:]))
+			}
+			if order[0x5c] != tc.flag {
+				t.Fatalf("order +0x5c = %d, want %d: the original restores the wrong cast action", order[0x5c], tc.flag)
+			}
+			cold := openCurrentEffectSave(t, f, raw)
+			assertCurrentWorldEqual(t, w, cold.live.world, "mid-cast cold LOAD")
+			_, second, b := saveCurrentEffect(t, cold)
+			if again := savedRecordRawForTest(t, castOrderRecord(t, second, b, 1), "U158"); !bytes.Equal(again, order) {
+				t.Fatal("second SAVE changed the cast order block")
+			}
+			for tick := 0; ; tick++ {
+				if tick == 64 {
+					t.Fatal("cast did not land within 64 ticks")
+				}
+				before, coldBefore := castOrderHP(w, 2), castOrderHP(cold.live.world, 2)
+				sim.Step(w, nil)
+				sim.Step(cold.live.world, nil)
+				if w.Hash() != cold.live.world.Hash() {
+					t.Fatalf("cold continuation diverged at tick %d", tick)
+				}
+				if landed := tc.landed(before, w); landed || tc.landed(coldBefore, cold.live.world) {
+					if !landed || !tc.landed(coldBefore, cold.live.world) {
+						t.Fatalf("cast landed out of step at tick %d", tick)
+					}
+					break
+				}
+			}
+		})
+	}
+}
+
+func TestCompletedBookAdmissionKeepsTheSelectionOfAKeylessSpellRecord(t *testing.T) {
+	f := castOrderFront(t)
+	initial, _, _ := saveCurrentEffect(t, f)
+	f = openCurrentEffectSave(t, f, initial)
+	w := f.live.world
+	sim.Step(w, []sim.Command{sim.Cast(1, 2, 6)})
+	for tick := 0; len(w.Actions().Books) != 0 || w.Entities()[0].PendingOrder.Kind != sim.PendingNone; tick++ {
+		if tick == 96 {
+			t.Fatal("cast did not complete")
+		}
+		sim.Step(w, nil)
+	}
+	_, doc, actions := saveCurrentEffect(t, f)
+	// The cast wire's output when the slot's Spell record is new this session
+	// (a book root's minted slot): the record has no key, so U44 holds 0.
+	r := castOrderRecord(t, doc, actions, 1)
+	spells, _ := savedObjectRefs(&r, "Spells")
+	for i := range doc.Objects {
+		if doc.Objects[i].Class == r.Class && savedRecordValueForTest(t, doc.Objects[i], "Identity") == savedRecordValueForTest(t, r, "Identity") {
+			savedObjectSetValue(&doc.Objects[i], "U44", 0)
+		}
+	}
+	savedObjectSetValue(&doc.Objects[spells[5]-1], "This", 0)
+	for _, finalize := range []bool{false, true} {
+		keyed, err := sav.CompleteDocumentKeys(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if finalize {
+			if err := finalizeCurrentBookSelection(&keyed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		saved := castOrderRecord(t, keyed, actions, 1)
+		want := savedRecordValueForTest(t, keyed.Objects[spells[5]-1], "This")
+		if got := savedRecordValueForTest(t, saved, "U44"); want == 0 || finalize != (got == want) {
+			t.Fatalf("finalize %v: U44=%#x, slot 6 key %#x", finalize, got, want)
+		}
+		raw, err := sav.EncodeDocumentData(keyed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cold := openCurrentEffectSave(t, f, raw)
+		if got := cold.live.world.Entities()[0].AdmittedBookSpell; finalize != (got == 6) {
+			t.Fatalf("finalize %v: cold LOAD selection %d", finalize, got)
+		}
+		if finalize {
+			assertCurrentWorldEqual(t, w, cold.live.world, "completed key selection cold LOAD")
+		}
+	}
+}
+
+func TestCompletedBookAdmissionWritesCurrentSelectionOnFirstSave(t *testing.T) {
+	for _, command := range []sim.Command{sim.Cast(1, 2, 6), sim.CastAt(1, 3, sim.CellPoint{X: 14, Y: 10})} {
+		f := castOrderFront(t)
+		initial, _, _ := saveCurrentEffect(t, f)
+		f = openCurrentEffectSave(t, f, initial)
+		w := f.live.world
+		sim.Step(w, []sim.Command{command})
+		if len(w.Actions().Books) != 1 {
+			t.Fatal("cast was not admitted")
+		}
+		for tick := 0; len(w.Actions().Books) != 0 || w.Entities()[0].PendingOrder.Kind != sim.PendingNone; tick++ {
+			if tick == 96 {
+				t.Fatal("cast did not complete")
+			}
+			sim.Step(w, nil)
+		}
+		raw, doc, actions := saveCurrentEffect(t, f)
+		r := castOrderRecord(t, doc, actions, 1)
+		spells, _ := savedObjectRefs(&r, "Spells")
+		slot := uint16(6)
+		if command.Kind == sim.KindCastAt {
+			slot = 3
+		}
+		want := savedRecordValueForTest(t, doc.Objects[spells[slot-1]-1], "This")
+		if got := savedRecordValueForTest(t, r, "U44"); got == 0 || got != want {
+			t.Fatalf("first SAVE after completed cast U44=%#x, admitted slot%d key%#x", got, slot, want)
+		}
+		if command.Kind == sim.KindCastAt {
+			continue
+		}
+		cold := openCurrentEffectSave(t, f, raw)
+		assertCurrentWorldEqual(t, w, cold.live.world, "completed book admission cold LOAD")
+		loss, err := sav.CloneDocumentData(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		actor := castOrderRecord(t, loss, actions, 1)
+		for i := range loss.Objects {
+			if loss.Objects[i].Class == actor.Class && savedRecordValueForTest(t, loss.Objects[i], "Identity") == savedRecordValueForTest(t, actor, "Identity") {
+				savedObjectSetValue(&loss.Objects[i], "U44", 0)
+			}
+		}
+		lostRaw, err := sav.EncodeDocumentData(loss)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lost := openCurrentEffectSave(t, f, lostRaw)
+		if lost.live.world.Entities()[0].AdmittedBookSpell != 0 || lost.live.world.Hash() == w.Hash() {
+			t.Fatal("ordinary selection removal failed its cold loss control")
+		}
+		_, next, nextActions := saveCurrentEffect(t, cold)
+		if got := savedRecordValueForTest(t, castOrderRecord(t, next, nextActions, 1), "U44"); got != want {
+			t.Fatalf("cold SAVE lost completed book admission: %#x != %#x", got, want)
+		}
+		for tick := 0; tick < 3; tick++ {
+			sim.Step(w, nil)
+			sim.Step(cold.live.world, nil)
+			if w.Hash() != cold.live.world.Hash() {
+				t.Fatal("completed selection changed post-LOAD continuation")
+			}
+		}
+	}
+}

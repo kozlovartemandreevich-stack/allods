@@ -1,0 +1,1197 @@
+package ui
+
+import (
+	"againrom/pkg/ui/widgetkit"
+	"fmt"
+	"image"
+	"image/color"
+	"math"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"againrom/pkg/render/camera"
+	"againrom/pkg/render/frame"
+	"againrom/pkg/render/terrain"
+	"againrom/pkg/render/text"
+	"againrom/pkg/render/textfit"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/vector"
+)
+
+type InspectionRecord struct {
+	Key            uint64 // host-owned session identity, restored with document history
+	Kind           RecordKind
+	Section, Index int // original section and file-order index (cell index for type 3)
+	Label          string
+	Cell, Size     image.Point
+	Spatial        bool
+	Marker         string
+	LinkedCells    []image.Point
+	FixedCell      bool
+	UnitBook       bool // a type-9 record that gives a unit a spell: the unit's own, never a map label
+	SetSize        int
+	Details        []string
+	Warning        string
+	Preview        *terrain.StaticFrame
+	Lines          []InspectionLine
+	References     []InspectionReference
+	Player, Group  int // a unit's or structure's owner slot and a unit's group number; 0 is none
+	// ScriptID is the number a script parameter names a unit or structure
+	// by; 0 for any other record.
+	ScriptID int
+	// SpellLink is the number a cell spell record names a unit or structure
+	// by: a unit's id, a structure's binding id; 0 for any other record.
+	SpellLink int64
+	// Hover is the status strip's line while the pointer is on the record's
+	// cell, in the font's encoding; empty shows nothing.
+	Hover string
+	// Definition names the definition a unit's placement sets, in the font's
+	// encoding; empty for a unit whose class alone selects it, and for any
+	// other record.
+	Definition string
+	// Name is a placed unit's one name in the editor, in the font's bytes:
+	// who it is, its number and its cell. The tree, the unit's window and
+	// the unit choices show it; empty for any other record.
+	Name string
+
+	// Footprint is the cells the record takes in the world the game builds
+	// from the map; empty: the cells of Cell and Size.
+	Footprint image.Rectangle
+}
+
+type InspectionDocument struct {
+	ReadOnly string // refusal reason; an empty value leaves capabilities to Edits
+	// Palettes lists the unit, structure and sack palettes of a map with no
+	// Edits; placing from them is refused.
+	Palettes      InspectionNewRecords
+	Viewer        *Viewer
+	Source, Name  string
+	Width, Height int
+	Records       []InspectionRecord
+	HeroRoles     map[int64]string
+	AddedRecord   RecordRef
+	SourceBytes   []byte // exact current model bytes, not a re-encoded map
+	ScriptNotice  string
+	// OpenNote is, on the document an open answers, what the host could
+	// not read beside the map, in the editor's words (UTF-8); empty: all.
+	OpenNote string
+	// AgainromOnly marks a map whose script holds an Againrom operation: the
+	// original cannot play its Againrom nodes (DIV-4009).
+	AgainromOnly bool
+	Drops        []image.Point          // the cells the map's script drops the party on
+	Script       *InspectionScriptModel // the script the trigger editor reads; nil: none
+	Edits        InspectionEdits        // optional; host owns persistence and safety
+	// Passability is, per cell and row-major, the arms that close the cell
+	// to a ground mover in the world the game builds from this map: zero for
+	// an open cell. nil: the host derives none and the view draws nothing.
+	Passability []PassArm
+	// PassArms names the bits of Passability, in the order the status line
+	// lists them; the host reads them from its one arm table.
+	PassArms []PassArmRow
+	// PassNote is the word the status line gives when the passability view is
+	// switched on: what its fill claims and does not; "".
+	PassNote string
+	// PassClosed is the hover's word for a cell with arms, one %s for them;
+	// "" is the closed-cell word.
+	PassClosed string
+	// PassValues is, per cell and row-major, the value the format's terrain
+	// build stores for the cell, which PassValueRows name with the move kinds
+	// each closes; nil: the view reads Passability alone.
+	PassValues    []uint8
+	PassValueRows []PassValueRow
+	// PassBrush are the passability brush's rows; nil: block and unblock.
+	PassBrush []PassBrushRow
+	// RawHeights shows a stored height as it is, not from the first game's zero.
+	RawHeights bool
+	// GroupsByOwner says a group is the pair of its owner and its number: one
+	// number of two owners is two groups, so the group list, the new group
+	// number and each group warning are the owner's alone.
+	GroupsByOwner bool
+	// Refused is, in a placement's preview, each record the placement
+	// refuses, with its footprint where it would have stood.
+	Refused []SelectionRefusal
+	// Playable is the cells inside the map's border ring; empty when the
+	// ring covers the map or the host names none.
+	Playable image.Rectangle
+}
+
+type InspectionEdits interface {
+	Dirty() bool
+	CanUndo() bool
+	CanRedo() bool
+	// Move, Clone, Delete, Fields and SetField address a record by its
+	// InspectionRecord Kind and Index. Players support Delete and Fields.
+	Move(kind RecordKind, index int, cell image.Point) (*InspectionDocument, error)
+	Clone(kind RecordKind, index int, cell image.Point) (*InspectionDocument, error)
+	Delete(kind RecordKind, index int) (*InspectionDocument, error)
+	Fields(kind RecordKind, index int) []InspectionField
+	SetField(kind RecordKind, index int, key string, value int64) (*InspectionDocument, error)
+	Undo() (*InspectionDocument, error)
+	Redo() (*InspectionDocument, error)
+	SaveAs(path string) (string, error)
+}
+
+// InspectionSaveFolder is implemented by edits whose host knows where the
+// Save As window starts; an empty answer leaves the window's own start.
+type InspectionSaveFolder interface {
+	SaveFolder() string
+}
+
+// InspectionInPlace is implemented by edits that can save over the map's own
+// host file. OwnFile says whether there is one; SaveInPlace writes it.
+type InspectionInPlace interface {
+	OwnFile() (string, bool)
+	SaveInPlace() (string, error)
+}
+
+// InspectionScript is implemented by edits whose host edits the map's script:
+// the drop cell and the targets of its win, lose and protect arms. Goals lists
+// the arms; SetGoalTarget points goal at the Unit or Structure record picked
+// on the map.
+type InspectionScript interface {
+	Goals() []InspectionGoal
+	SetGoalTarget(goal int, kind RecordKind, index int) (*InspectionDocument, error)
+	SetDropCell(cell image.Point) (*InspectionDocument, error)
+}
+
+// InspectionGoal is one row of the script panel. Pick is the record kind a
+// click on the map must name. Kind and Index address the script record the
+// row edits, Index -1 for the row that adds one. Cell is where the current
+// target stands, when HasCell.
+type InspectionGoal struct {
+	Arm, Text string
+	Pick      RecordKind
+	Kind      RecordKind
+	Index     int
+	Cell      image.Point
+	HasCell   bool
+	OpenKind  RecordKind
+	OpenIndex int
+}
+
+// InspectionTable is the data of a table a page hosts in the popup's list
+// box: the head and the share (percent of the row) of each column, and the
+// rows.
+type InspectionTable struct {
+	Heads  []string
+	Shares []int
+	Rows   []InspectionTableRow
+}
+
+// InspectionTableRow is a table row's text per column and the key of the
+// action a press on the row runs.
+type InspectionTableRow struct {
+	Cells []string
+	Key   string
+}
+
+// InspectionField is one control or derived read-only block of a record.
+type InspectionField struct {
+	// Note marks a read-only text field as a note of that kind: the window
+	// shows it in its page's notes block, not as a row.
+	Note            NoteKind
+	Column          int
+	Action          bool
+	Icons           map[int64]*image.RGBA
+	Section, Parent string
+	ReadOnly        bool
+	Lines           []InspectionLine
+	Key, Label      string
+	Meaning         string
+	Value           int64
+	Text            bool
+	TextValue       string
+	Choices         []InspectionChoice
+	Groups          []InspectionChoiceGroup                        `json:"-"`
+	Pictures        func([]InspectionChoice) map[int64]*image.RGBA `json:"-"`
+	ChoicePad       []image.Point                                  `json:"-"`
+	// ChoiceLines holds each choice's label as the lines a list shows.
+	ChoiceLines [][]string `json:"-"`
+	// ValueWidth is the characters the field's widest value takes in decimal,
+	// sign included, from the editor's bound for it; a card input holds that.
+	ValueWidth int `json:"-"`
+	// Group is the heading the field shows under; "" for none.
+	Group string
+	// Detail, on a field of a list page's thing, is the view of the thing
+	// the field shows in: "" for the thing's own view, else the name a
+	// button of the key ModDetailKey+name opens, whose fields replace it.
+	// Inline, on an action, stands it as a button row among the fields
+	// instead of a button in the thing's head.
+	Detail string
+	Inline bool
+	// Table, on a read-only field, stands in the page's column as the
+	// popup's list box with the table's columns.
+	Table *InspectionTable
+	// IconTip shows a choice's picture at full size in the editor's tip
+	// over its row of the open list, and none in the row: a speaker's face,
+	// which a row's height cannot show.
+	IconTip bool
+	// IconNotes are the hover lines of the pictures of the choices they
+	// name, by value: a dialogue card shows one over that speaker's portrait.
+	IconNotes map[int64]string
+	// Inherit marks a value the record may leave to its template: Absent is
+	// the value the record stores for that, which an empty field writes, and
+	// Inherited is the value the game uses meanwhile. An Absent of 0 means
+	// the record cannot store 0 itself.
+	Inherit   bool
+	Absent    int64
+	Inherited string
+	// Shut lists choice values the list shows but refuses, each label
+	// carrying its reason.
+	Shut []int64
+	// Toward marks a player's relation field: the relation toward player
+	// Toward, counted from 1; zero for every other field.
+	Toward int
+	// ListAll uses the whole window to fit the list when neither side of the field can hold it.
+	ListAll bool
+	// Wrap, on a text field, shows it as a box that wraps the text and grows
+	// until the text shows whole.
+	Wrap bool
+	// Link, on a read-only field, is the record its row opens in the one
+	// window, with Back to this one: a unit's sack. The zero RecordRef
+	// opens none.
+	Link RecordRef
+	// Picture, on a read-only field, is drawn under its lines: the face a
+	// dialogue shows for a unit's speaker.
+	Picture *image.RGBA
+	// Pick, on a text field of W, is the extensions of the host file a press
+	// or Enter asks for; the field takes the chosen path as its value.
+	Pick []string `json:",omitempty"`
+	// Grid, on a choice field of W, shows the choices as one grid of
+	// picture cells (Icons), each named under its picture; a press picks
+	// the choice. Variations are each choice's hover pictures.
+	Grid       bool                    `json:",omitempty"`
+	Variations map[int64][]*image.RGBA `json:"-"`
+	// Small, on a Grid field, draws each cell at its picture's own size
+	// with no name under it: the tip names it, and a cell without a
+	// picture shows its Marks text. Ticked are the choices it ticks.
+	Small  bool             `json:",omitempty"`
+	Marks  map[int64]string `json:"-"`
+	Ticked []int64          `json:",omitempty"`
+	// Captions, on a Grid field of W, name each cell under its picture, by
+	// the choice's value; the grid's Groups head its cells.
+	Captions map[int64]string `json:"-"`
+	// Book, on a field of W, is the spell book its page shows under the
+	// grid, drawn by the game's book painter.
+	Book *InspectionBook `json:"-"`
+	// WorldMap, on a field of W, is the world map its page shows, with the
+	// marks a press chooses and a drag moves.
+	WorldMap *InspectionWorldMap `json:"-"`
+	// Of, on an Action field of W, is the key of the field whose row
+	// carries it as a button; "" for a button of a row of its own.
+	Of string `json:",omitempty"`
+	// Dialogue, on an Action field of W, is the dialogue file its press
+	// opens in the dialogue window.
+	Dialogue DialogueRef `json:",omitzero"`
+	// CellPair, on the X field of a map cell, is the key of its Y field:
+	// the row carries an On map button whose click sets both. CellOwn marks
+	// the pair as the record's own cell, which then has no cell row of its
+	// own.
+	CellPair string `json:",omitempty"`
+	CellOwn  bool   `json:",omitempty"`
+	// Pair, on a text field of W, names the key of a companion text field
+	// shown side by side on the same row; Tag labels each input (such as EN
+	// and RU).
+	Pair string `json:",omitempty"`
+	Tag  string `json:",omitempty"`
+	// Langs, on a text field of W in one language, is its text in every
+	// language by code; the field's key ends ".<code>" of its own. The page
+	// shows one; the MCP page read gives each.
+	Langs map[string]string `json:",omitempty"`
+	// ChoiceRows, on a choice field of a page of rows of W, is the key of
+	// the row a choice names, by the choice's value.
+	ChoiceRows map[int64]string `json:",omitempty"`
+	// Path, on a read-only text field of W, is a folder path shown after the
+	// field's Label on one line, its start cut and marked when it does not
+	// fit. EchoToken in it is replaced by the text typed now in the field
+	// whose key is Echo, so the line follows the typing.
+	Path string `json:",omitempty"`
+	Echo string `json:",omitempty"`
+}
+
+// EchoToken is the part of a Path that the typed text of the field named by
+// Echo stands in for.
+const EchoToken = "<id>"
+
+// pathLine is the one line of a field with a Path: its label, then the path
+// with the typed text put in and its start cut to the width.
+func (e *MapEditor) pathLine(f InspectionField, width int) string {
+	path := f.Path
+	if f.Echo != "" {
+		for i, g := range e.obj.fields {
+			if g.Key != f.Echo || i >= len(e.obj.buf) {
+				continue
+			}
+			if typed := strings.TrimSpace(e.obj.buf[i]); typed != "" {
+				path = strings.Replace(path, EchoToken, typed, 1)
+			}
+		}
+	}
+	head := ""
+	if f.Label != "" {
+		head = e.editorHostText(f.Label + ": ")
+	}
+	body := e.bodyFont()
+	if body == nil {
+		return head + e.editorHostText(path)
+	}
+	fit := textfit.Spec{Measure: body.Advance, Unit: textfit.Byte, Side: textfit.Start}
+	return head + fit.Fit(e.editorHostText(path), width-body.Advance(head))
+}
+
+// InspectionChoice is one value a field can take; Label is in the font's bytes.
+type InspectionChoice struct {
+	Value int64
+	Label string
+}
+
+// choiceLines are choice n's lines, or its label whole.
+func choiceLines(f InspectionField, n int) []string {
+	if n < len(f.ChoiceLines) && len(f.ChoiceLines[n]) > 0 {
+		return f.ChoiceLines[n]
+	}
+	return []string{f.Choices[n].Label}
+}
+
+// EditorMap is one row of the map list: its key, its label, and whether the
+// list shows it among the multiplayer maps (else the single-player maps).
+type EditorMap struct {
+	Key, Label  string
+	Multiplayer bool
+}
+type InspectionOpener func(string) (*InspectionDocument, error)
+
+// MapEditor is an authored-map canvas. It has no game App, command queue,
+// mission or simulation ticking seam. Host callbacks own edits and file writes.
+type MapEditor struct {
+	mcp                         editorMCP
+	mcpSwitch                   func(on bool) error // starts or stops the MCP server; nil: the window has no switch
+	mcpFixed                    bool                // the server's transport cannot be switched from the window
+	hitKeep                     chromeHitKeep       // the chrome hit answer within one hover sample
+	specKeep                    specKeep            // the object spec built once within one chrome composition
+	hostTextSets                int                 // how many host text encoders were set
+	doc                         *InspectionDocument
+	font                        *text.Font
+	maps                        []EditorMap
+	open                        InspectionOpener
+	modHost                     func() ModWindowHost
+	hostText                    func(string) string
+	hostDecode                  func(string) string
+	heroRoles                   map[int64]string // hero N's role in host text; empty: the label is a number
+	nativeInput                 func() editorNativeInput
+	pathDialog                  editorPathDialog
+	selected                    int
+	filter                      int
+	barSets                     map[string]barWindowSet
+	barOwner                    string
+	editorMode                                             // the window's mode: catalogue, prompt, pick, brush and report
+	testPartyKept               map[string]map[string]bool // the party window's choice by card key, kept in the editor's profile
+	testPartyHero               int                        // the kind of hero the map maker last chose in the party window
+	testPartyCustom             bool                       // the party window's switch for a mission with its own party: false is Standard, true Custom
+	message                     string
+	messageKept                 string // the message of an error that left the map and its history as they were
+	down, moved                 bool
+	press                       image.Point
+	window                      image.Point
+	deviceScale                 float64         // device pixels per point; 0 and 1 draw on the window itself
+	pointsFrame                 *ebiten.Image   // the frame in points at another device scale
+	windowText                  []text.DrawCall // kept text the window draws after the scaler, at device resolution
+	focusedReference            int             // 1-based on the selected record; 0 means none
+	recordDrag                  *editorRecordDrag
+	cancelledDrag               bool // consume the remainder of a cancelled press
+	textSmoothingEnabled        bool
+	textOverlay                 textOverlay
+	textLayers                  []textLayer
+	chromeWindows               []ChromeWindow // what ChromeWindows reads: the windows the last captured chrome drew
+	chromeSettled               chromeSettled
+	chromePool                  []*image.RGBA // pictures kept to compose on and settle into
+	chromeGen                   uint64
+	chromeStep                  chromeStep
+	chromeScratch               []byte
+	chromeUploadedGen           uint64 // the settled text chromeImage holds
+	chromeUploadedTo            *ebiten.Image
+	textCaptured, textKept      int
+	placementKey                string
+	placementDoc, placementView *InspectionDocument
+	placementErr                error
+	dragCheckKey                string // the move dragCheck answers, on dragCheckDoc
+	dragCheckDoc                *InspectionDocument
+	dragCheck                   map[RecordRef]bool
+	cancelRestore               func()
+	listRestore                 func()
+	selection                   selectionState
+	input                       editorInputState
+	place                       placeGrid
+	relations                   relationMatrix
+	lastSeed                    uint32 // the seed the last whole-map command took
+	panels                      editorPanels
+	kept                        map[string]image.Point // the size each keeping list window was dragged to, by window name; outside editorChrome, so a cancelled window does not take it back
+	props                       propertyView           // the object window's plain or technical view
+	tree                        editorTree
+	search                      barSearch
+	openMaps                    []*openMap            // the open maps in tab order, while a second one was opened; the shown one's entry is filled when it is left
+	shownMap                    int                   // the place of the map shown in openMaps
+	leaveQueue                  []*InspectionDocument // the maps the unsaved-changes question still asks about
+	editorChrome
+}
+
+func NewMapEditor(font *text.Font, maps []EditorMap, open InspectionOpener) *MapEditor {
+	return &MapEditor{font: font, maps: maps, open: open, selected: -1, editorMode: editorMode{catalog: true}, window: image.Pt(1280, 800), textSmoothingEnabled: true,
+		editorChrome: editorChrome{obj: objectEdit{record: -1, focus: -1, open: -1, cell: -1, pickField: -1}}}
+}
+
+func (e *MapEditor) SetTextSmoothing(enabled bool) { e.textSmoothingEnabled = enabled }
+
+func (e *MapEditor) TextSettle() (captured, kept, fallbacks int) {
+	return e.textCaptured, e.textKept, 0
+}
+
+func (e *MapEditor) TextFates() []TextFate {
+	return (&App{textLayers: e.textLayers}).TextFates()
+}
+
+func (e *MapEditor) Document() *InspectionDocument { return e.doc }
+func (e *MapEditor) Message() string               { return e.message }
+func (e *MapEditor) Selected() int                 { return e.selected }
+
+// SetHostTextEncoder supplies the install's UTF-8-to-font encoding outside the
+// UI tier. Record and item strings are already font-encoded by the loader.
+func (e *MapEditor) SetHostTextEncoder(encode func(string) string, decode ...func(string) string) {
+	e.hostText, e.graphKept, e.barRects = encode, graphKeep{}, barRectsKeep{}
+	e.hostTextSets++
+	if len(decode) > 0 {
+		e.hostDecode = decode[0]
+	}
+}
+
+// SetHeroRoles supplies the roles in host text the hero band's labels name:
+// hero N with a role reads "Hero N: role" (HeroLabels).
+func (e *MapEditor) SetHeroRoles(roles map[int64]string) { e.heroRoles = roles }
+
+// Open opens the map named source. With unsaved changes it asks first. In
+// a mod the map opens beside the open maps, and a map already open is shown.
+func (e *MapEditor) Open(source string) error {
+	if i := e.openMapOf(source); i >= 0 {
+		e.ShowOpenMap(i)
+		return nil
+	}
+	if set, ok := e.mapSet(); ok && e.doc != nil && !sameMapSource(e.doc.Source, source) && ParseMapSource(source).Kind != SourceNew && !set.OtherMod(source) {
+		return e.openMap(source)
+	}
+	if e.Dirty() {
+		e.askLeave(leaveStep{open: true, source: source})
+		return nil
+	}
+	return e.openMap(source)
+}
+
+func (e *MapEditor) openMap(source string) error {
+	if e.open == nil {
+		e.message = e.plainWord("editor.open.noopener")
+		return fmt.Errorf("%s", e.message)
+	}
+	// A map of another mod replaces the open mod's maps; it opens beside them
+	// only in the mod they belong to.
+	set, inMod := e.mapSet()
+	leaves := inMod && set.OtherMod(source)
+	next, err := e.open(source)
+	if err == nil {
+		err = checkOpened(next)
+	}
+	if err != nil {
+		e.keptError(err)
+		return err
+	}
+	if inMod && !leaves && ParseMapSource(source).Kind != SourceNew {
+		if set, ok := Seam[InspectionMapSet](next.Edits); ok && set.InMod() {
+			return e.addOpenMap(next)
+		}
+	}
+	e.showOpened(next)
+	return nil
+}
+
+// checkOpened refuses a document the window cannot show.
+func checkOpened(next *InspectionDocument) error {
+	if next == nil || next.Viewer == nil {
+		return fmt.Errorf("map opener returned no view")
+	}
+	return nil
+}
+
+// showOpened makes the document next the one map the window has open, the
+// catalogue and every popup left.
+func (e *MapEditor) showOpened(next *InspectionDocument) {
+	e.openMaps, e.shownMap, e.leaveQueue = nil, 0, nil
+	e.showDoc(next, nil)
+	e.nameOpenMaps(nil)
+}
+
+// showDoc makes the document next the map the window shows, the catalogue
+// and every popup left. kept is the open map it was left as, which comes
+// back with its view, its selection, its list and its brush; nil: the map
+// is newly opened and is fitted to the window.
+func (e *MapEditor) showDoc(next *InspectionDocument, kept *openMap) {
+	next.Viewer.editorView = true
+	next.Viewer.wheelZoomPercent = 0
+	e.doc = next
+	e.place.icons, e.brush.variantIcons = nil, nil
+	e.place.sack, e.place.cast = nil, castPalette{}
+	e.barSets, e.barOwner = nil, ""
+	e.formAgreed = false
+	e.saveStatus = saveNotice{}
+	e.cancelRestore = nil
+	e.listRestore = nil
+	e.Layout(e.window.X, e.window.Y)
+	x := leaveDrag | leavePick | leaveReport | leaveCatalog | leavePrompt | leavePanel | leaveObject
+	if e.brush.mode == brushObjects {
+		x |= leaveBrush
+	}
+	e.leave(x)
+	e.selected, e.filter, e.listShown = -1, 0, false
+	e.focusedReference, e.objectTop, e.groupSel = 0, 0, editorGroup{}
+	e.objectBack = nil
+	e.messagePage, e.dialog = 0, nil
+	e.listWheel, e.objectWheel = 0, 0
+	e.placementKey, e.placementDoc, e.placementView, e.placementErr = "", nil, nil, nil
+	e.dragCheckKey, e.dragCheckDoc, e.dragCheck = "", nil, nil
+	e.brush.endStroke()
+	e.clearSelection()
+	if kept != nil {
+		e.message = ""
+		e.returnMode(kept.mode)
+		e.filter, e.listShown = kept.filter, kept.listShown
+		if len(kept.refs) > 1 {
+			e.setSelection(kept.refs)
+		} else if kept.selected >= 0 {
+			e.Select(kept.selected, false)
+		}
+		return
+	}
+	e.message = next.OpenNote
+	e.Fit()
+	if _, ok := e.mapPanel(); ok {
+		e.openPanel()
+	}
+}
+
+func (e *MapEditor) Fit() {
+	if e.doc == nil {
+		return
+	}
+	c := e.doc.Viewer.cam
+	z := e.fitZoom()
+	c.SetMinimumZoom(math.Min(camera.ZoomMin, z))
+	c.SetZoom(z)
+	c.X, c.Y = 0, 0
+	c.Clamp()
+}
+
+func (e *MapEditor) fitZoom() float64 {
+	c := e.doc.Viewer.cam
+	return math.Min(float64(c.ViewW)/c.WorldW(), float64(c.ViewH)/c.WorldH())
+}
+
+func (e *MapEditor) Select(index int, jump bool) bool {
+	if e.tree.entry {
+		e.tree.entry, e.tree.followed = false, ""
+	}
+	e.messagePage, e.dialog = 0, nil
+	e.unitSummaryOpen = false
+	_, variable := e.scriptVariableRow(index)
+	if !variable && (e.doc == nil || index < 0 || index >= len(e.doc.Records)) {
+		return false
+	}
+	e.raisePopup(popObject)
+	if variable {
+		e.selected, e.objectTop, e.objectHidden = index, 0, false
+		e.groupSel, e.objectBack = editorGroup{}, nil
+		e.obj.open, e.obj.focus = -1, -1
+		return true
+	}
+	e.selected, e.objectTop, e.objectHidden = index, 0, false
+	e.triggerDetails = 0
+	e.focusedReference, e.objectWheel = 0, 0
+	e.groupSel, e.objectBack = editorGroup{}, nil
+	e.replaceGroup(nil)
+	e.noteSelection("", nil)
+	r := e.doc.Records[index]
+	if jump && r.Spatial {
+		e.centerOn(r.Cell)
+	}
+	if c, ok := e.triggerCentre(index); jump && ok {
+		e.centerOn(c)
+	}
+	return true
+}
+
+// centerOn scrolls the map to cell at full zoom.
+func (e *MapEditor) centerOn(cell image.Point) {
+	v := e.doc.Viewer
+	x, y := e.cellCenter(cell)
+	v.cam.SetZoom(1)
+	v.cam.X = x - float64(v.cam.ViewW)/2
+	v.cam.Y = y - float64(v.cam.ViewH)/2
+	v.cam.Clamp()
+}
+
+// cellCenter is the world centre of cell, clamped into the map: the point
+// where the game draws a path leg on that cell.
+func (e *MapEditor) cellCenter(cell image.Point) (float64, float64) {
+	cell.X = max(0, min(cell.X, e.doc.Width-1))
+	cell.Y = max(0, min(cell.Y, e.doc.Height-1))
+	return e.doc.Viewer.cellWorldCentre(cell)
+}
+
+func (e *MapEditor) rows() []int { return e.recordsOf(e.filter) }
+
+// recordsOf are the records the records list filter shows, in its order.
+func (e *MapEditor) recordsOf(filter int) []int {
+	if e.doc == nil {
+		return nil
+	}
+	if filter == editorScriptsFilter {
+		var out []int
+		for _, section := range e.scriptSections() {
+			out = append(out, section...)
+		}
+		return out
+	}
+	var out []int
+	for i, r := range e.doc.Records {
+		show := filter == 0
+		switch filter {
+		case editorCellSpellsFilter:
+			show = r.Kind == KindEnchantment && r.Spatial
+		case 5:
+			show = !r.Spatial
+		case 6:
+			show = r.Warning != ""
+		default:
+			if filter != 0 {
+				show = r.Kind.Listed() && r.Kind.Filter() == filter
+			}
+		}
+		if show {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func (e *MapEditor) Pointer(in Input, now time.Time) {
+	defer e.dropLostPick()
+	if !in.PrimaryDown && e.search.closeOnRelease {
+		defer e.searchLeave(false)
+	}
+	if in.SecondaryDown && e.pick != pickNone {
+		e.leave(leavePick)
+		if e.prompt.kind == promptPlace {
+			e.leave(leavePrompt)
+		}
+		return
+	}
+	// A right press clears the brush as Esc does; in Forest mode the right
+	// button thins instead.
+	if in.SecondaryDown && e.brushActive() && !e.brushErases() && !e.brush.down {
+		if e.listKind() == "brush" {
+			e.cancelPopup(popList)
+		} else {
+			e.leave(leaveBrush)
+		}
+		return
+	}
+	if e.pathDialog.pending != nil {
+		return
+	}
+	if wheeled(in) && e.scrollTip(image.Pt(in.CursorX, in.CursorY), in) {
+		in.WheelY = 0
+	}
+	if in.Alt && wheeled(in) && e.brushActive() {
+		// Alt+wheel sizes the brush; the plain wheel still zooms and scrolls.
+		e.brushWheel(in)
+		in.WheelY = 0
+	}
+	if e.chromePointer(in, now) {
+		e.hoverOK = false
+		if e.doc != nil {
+			e.doc.Viewer.dragging = false
+		}
+		return
+	}
+	if e.doc == nil {
+		e.down = in.PrimaryDown
+		return
+	}
+	if (in.PrimaryDown || in.MiddleDown) && !e.down {
+		e.modYieldKeys()
+	}
+	// The map's own window starts right of the left panel.
+	in.CursorX -= e.mapArea().Min.X
+	x, y := e.doc.Viewer.windowToFrame(in.CursorX, in.CursorY)
+	rail := e.doc.Viewer.cam.ViewW
+	p := image.Pt(x, y)
+	e.hoverAt(p)
+	if e.placePointer(in, p, rail) {
+		return
+	}
+	if e.brushPointer(in, p, rail) {
+		return
+	}
+	if e.marqueePointer(in, p, rail) {
+		return
+	}
+	if e.dragRecord(in, p, rail) {
+		return
+	}
+	if e.boxPointer(in, p, rail) {
+		return
+	}
+	if in.PrimaryDown && !e.down {
+		e.press = p
+		e.moved = false
+	}
+	if e.down && (math.Abs(float64(x-e.press.X)) > 4 || math.Abs(float64(y-e.press.Y)) > 4) {
+		e.moved = true
+	}
+	released := e.down && !in.PrimaryDown && !e.moved
+	e.down = in.PrimaryDown
+	if e.blocksCanvas() {
+		return
+	}
+	e.doc.Viewer.step(in, now)
+	if released {
+		if e.pick != pickNone {
+			e.pickAt(p)
+			return
+		}
+		e.selectAt(p)
+	}
+}
+
+func (e *MapEditor) Update() error {
+	e.mcpWatch()
+	if e.updateMCP() {
+		e.mcpTrackNative()
+		return nil
+	}
+	if e.exitAsked {
+		return ebiten.Termination
+	}
+	e.deferSaves = true
+	defer func() { e.deferSaves = false }()
+	if ran, err := e.runDeferredSave(); ran {
+		if err == ebiten.Termination {
+			return err
+		}
+		return nil
+	}
+	if e.PollPathDialog() {
+		return nil
+	}
+	native := e.readNative()
+	if e.pathDialog.rearm {
+		if !native.keysDown && !native.canvas.PrimaryDown && !native.canvas.SecondaryDown && !native.canvas.MiddleDown {
+			e.pathDialog.rearm = false
+		}
+		return nil
+	}
+	if native.closing {
+		if err := e.Key("close"); err != nil {
+			return err
+		}
+	}
+	if native.pressed(ebiten.KeyControl) && native.justPressed(ebiten.KeyTab) {
+		// Ctrl+Tab and Ctrl+Shift+Tab turn the open maps of the mod.
+		key := "nextmap"
+		if native.pressed(ebiten.KeyShift) {
+			key = "prevmap"
+		}
+		return e.Key(key)
+	}
+	if handled, err := e.modNativeKeys(native); handled {
+		return err
+	}
+	typing, _ := e.updateTextInput(native, time.Now())
+	for _, k := range []struct {
+		key  ebiten.Key
+		name string
+	}{{ebiten.KeyEscape, "escape"}, {ebiten.KeyEnter, "enter"}, {ebiten.KeyNumpadEnter, "enter"}, {ebiten.KeyBackspace, "backspace"}, {ebiten.KeyPageUp, "pageup"}, {ebiten.KeyPageDown, "pagedown"}, {ebiten.KeyHome, "home"}, {ebiten.KeyEnd, "end"}, {ebiten.KeyArrowUp, "up"}, {ebiten.KeyArrowDown, "down"}} {
+		if native.justPressed(k.key) {
+			name := k.name
+			if (name == "up" || name == "down") && (e.messagePage != 0 || e.obj.wiz != nil) && native.pressed(ebiten.KeyAlt) {
+				name = "card" + name // the dialog editor's card moves, even while typing
+			}
+			if typing && name != "escape" && name != "enter" && name != "pageup" && name != "pagedown" && name != "cardup" && name != "carddown" {
+				continue
+			}
+			if name == "enter" && native.pressed(ebiten.KeyShift) && e.multilinePrompt() {
+				name = "newline"
+			}
+			if name == "enter" && native.pressed(ebiten.KeyControl) && e.nativeUnitWindow() {
+				name = "applyobject"
+			}
+			if err := e.Key(name); err == ebiten.Termination {
+				return err
+			}
+		}
+	}
+	if !e.prompt.modal() && native.pressed(ebiten.KeyControl) && native.justPressed(ebiten.KeyF) {
+		_ = e.Key(searchKey)
+	}
+	if !e.prompt.modal() && !e.objectTyping() && !e.treeTyping() && !e.searchTyping() {
+		for _, p := range sidePanels {
+			if native.justPressed(p.hotkey) {
+				_ = e.Key(p.key)
+			}
+		}
+		if native.pressed(ebiten.KeyControl) {
+			if native.justPressed(ebiten.KeyZ) {
+				key := "undo"
+				if native.pressed(ebiten.KeyShift) {
+					key = "redo"
+				}
+				_ = e.Key(key)
+			}
+			if native.justPressed(ebiten.KeyY) {
+				_ = e.Key("redo")
+			}
+			if native.justPressed(ebiten.KeyS) {
+				_ = e.Key("saveas")
+			}
+			if native.justPressed(ebiten.KeyC) {
+				_ = e.Key("copy")
+			}
+			if native.justPressed(ebiten.KeyV) {
+				_ = e.Key("paste")
+			}
+			if native.justPressed(ebiten.KeyE) {
+				_ = e.Key("randomterrain")
+			}
+			if native.justPressed(ebiten.KeyR) && native.pressed(ebiten.KeyShift) {
+				_ = e.Key("randomheights")
+			}
+		}
+		for n := 0; n < 9; n++ {
+			if native.justPressed(ebiten.KeyDigit1 + ebiten.Key(n)) {
+				key := "group"
+				if native.pressed(ebiten.KeyControl) {
+					key = "togroup"
+				}
+				_ = e.Key(key + string(rune('1'+n)))
+			}
+		}
+		if native.justPressed(ebiten.KeyO) {
+			_ = e.Key("open")
+		}
+		if e.pathDialog.pending != nil {
+			return nil
+		}
+		for _, k := range []struct {
+			key  ebiten.Key
+			name string
+		}{{ebiten.KeyC, "clone"}, {ebiten.KeyDelete, "delete"}, {ebiten.KeyE, "field"}, {ebiten.KeyS, "sack"}, {ebiten.KeyD, "drop"}, {ebiten.KeyG, "goals"}, {ebiten.KeyT, "terrain"}, {ebiten.KeyH, "height"}, {ebiten.KeyB, "objects"}, {ebiten.KeyQ, "passability"}, {ebiten.KeyLeftBracket, "radiusdown"}, {ebiten.KeyRightBracket, "radiusup"}, {ebiten.KeyN, "new"}, {ebiten.KeyU, "unit"}, {ebiten.KeyJ, "structure"}, {ebiten.KeyK, "stock"}, {ebiten.KeyI, "recipe"}, {ebiten.KeyP, "players"}, {ebiten.KeyA, "player"}, {ebiten.KeyF5, "testplay"}, {ebiten.KeyM, "metadata"}, {ebiten.KeyX, "pages"}, {ebiten.KeyW, "package"}, {ebiten.KeyF1, "help"}, {ebiten.KeyF2, "scripts"}, {ebiten.KeyL, "drawarea"}, {ebiten.KeyV, "heightlabels"}, {ebiten.KeyZ, "passview"}, {ebiten.KeyY, "playertint"}} {
+			if native.justPressed(k.key) && !native.pressed(ebiten.KeyControl) {
+				_ = e.Key(k.name)
+			}
+		}
+		if native.justPressed(ebiten.KeyF3) {
+			_ = e.Key("casts")
+		}
+		if native.justPressed(ebiten.KeyF4) {
+			_ = e.Key("newtrigger")
+		}
+		if native.justPressed(ebiten.KeyF) && !native.pressed(ebiten.KeyControl) {
+			e.Fit()
+		}
+		if native.justPressed(ebiten.KeyR) && !native.pressed(ebiten.KeyControl) {
+			_ = e.Key("report")
+		}
+	}
+	if native.justPressed(ebiten.KeyTab) && (e.prompt.fields() || e.objectTyping() || e.nativeUnitWindow() && !e.objectHidden) {
+		_ = e.Key("tab")
+	}
+	canvas := e.mcpCanvas(native.canvas)
+	if typing {
+		canvas.PanLeft, canvas.PanRight, canvas.PanUp, canvas.PanDown = false, false, false, false
+	}
+	e.Pointer(canvas, time.Now())
+	e.windowCursor()
+	return nil
+}
+
+func (e *MapEditor) Layout(w, h int) (int, int) {
+	e.window = image.Pt(w, h)
+	if e.doc != nil && w > 0 && h > 0 {
+		v := e.doc.Viewer
+		area := e.mapArea()
+		fw, fh := area.Dx(), area.Dy()
+		if v.frameW != fw || v.frameH != fh {
+			releaseFrameCanvas(&v.canvas)
+		}
+		// The frame is the map area: centred at scale 1 in a window the map
+		// area's top above and below it, its top is the map area's top. Its
+		// window is the map area's columns; mapOrigin adds the left panel.
+		v.frameW, v.frameH = fw, fh
+		v.place = frame.Fit(fw, fh, fw, 2*area.Min.Y+fh)
+		v.syncMapViewport()
+		v.cam.SetMinimumZoom(math.Min(camera.ZoomMin, e.fitZoom()))
+	}
+	return w, h
+}
+
+func (e *MapEditor) drawPoints(screen *ebiten.Image) {
+	screen.Fill(editorInk)
+	e.textCaptured, e.textKept = 0, 0
+	e.textLayers = e.textLayers[:0]
+	if e.textSmoothingEnabled {
+		text.ResetCapture()
+	}
+	if e.doc != nil {
+		v := e.doc.Viewer
+		v.syncMapViewport()
+		ensureLayerImage(&v.canvas, image.Pt(v.frameW, v.frameH))
+		v.canvas.Clear()
+		e.applyPlayerTint()
+		v.drawFrame(v.canvas)
+		if f, ok := e.placement(); ok {
+			e.drawPlacement(v.canvas, f)
+		}
+		e.drawMarkers(v.canvas)
+		ox, oy := e.mapOrigin()
+		op := &ebiten.DrawImageOptions{}
+		op.GeoM.Scale(v.place.Scale(), v.place.Scale())
+		op.GeoM.Translate(ox, oy)
+		screen.DrawImage(v.canvas, op)
+	}
+	e.windowText = nil
+	if kept := e.drawChrome(screen); len(kept) > 0 {
+		if e.textAtWindow() {
+			e.windowText = kept
+		} else {
+			e.textOverlay.drawChrome(screen, kept, e.chromeStep)
+		}
+	}
+	e.drawMCP(screen)
+}
+
+// textAtWindow reports that the chrome's smoothed text is drawn on the window
+// after the scaler, at device resolution, not onto the points frame the
+// scaler would resample. A pending frame read keeps it on the points frame,
+// which that read returns.
+func (e *MapEditor) textAtWindow() bool {
+	if !editorPresentation.scaled(e.deviceScale) {
+		return false
+	}
+	m := &e.mcp
+	return m.call == nil || m.call.Name != "frame"
+}
+
+// The message is UTF-8, converted once as the box draws. Installed labels are in
+// the font encoding already and never pass through this twice.
+func (e *MapEditor) editorHostText(s string) string {
+	if e.hostText != nil {
+		return e.hostText(s)
+	}
+	return s
+}
+
+// editorTextLines breaks s to width in the font's advance, nothing lost: the
+// lines laid end to end are s with its newlines made spaces.
+func editorTextLines(f *text.Font, s string, width int) []string {
+	return editorRule.plain(lineBox{Measure: advanceOf(f), Width: width}, s)
+}
+
+// editorFit is how the editor fits its text: in the font's bytes, one byte
+// one glyph, cut at the end.
+func editorFit(f *text.Font) textfit.Spec {
+	return textfit.Spec{Measure: f.Advance, Unit: textfit.Byte, Side: textfit.End}
+}
+
+func editorClip(f *text.Font, s string, width int) string {
+	if f == nil {
+		return s
+	}
+	return editorFit(f).Fit(s, width)
+}
+
+func (e *MapEditor) drawMarkers(dst *ebiten.Image) {
+	v := e.doc.Viewer
+	// Clip annotations to the canvas, including strokes at its very edge.
+	clip := dst.SubImage(image.Rect(0, 0, v.cam.ViewW, v.cam.ViewH)).(*ebiten.Image)
+	e.drawPassability(clip)
+	for _, s := range e.markerLines() {
+		vector.StrokeLine(clip, s.x0, s.y0, s.x1, s.y1, 1, s.color, false)
+	}
+}
+
+type editorLine struct {
+	x0, y0, x1, y1 float32
+	color          color.RGBA
+}
+
+func (e *MapEditor) markerLines() []editorLine {
+	v := e.doc.Viewer
+	var out []editorLine
+	tint := func(refused bool) color.RGBA {
+		if refused {
+			return editorWarning
+		}
+		return editorGold
+	}
+	f, placing := e.placement()
+	if placing && !f.Dragged {
+		// The footprints switch off leaves the anchor cell alone.
+		cells := f.Cells
+		if len(cells) == 0 || e.view.hideFootprints {
+			cells = []placementCells{{Rect: image.Rectangle{Min: f.Cell, Max: f.Cell.Add(image.Pt(1, 1))}, Refused: f.Refused}}
+		}
+		for _, c := range cells {
+			out = append(out, e.cellBoxLines(c.Rect, tint(c.Refused))...)
+		}
+	}
+	for i, r := range e.doc.Records {
+		member := e.inSelection(i)
+		dragRefused := false
+		if d := e.recordDrag; d != nil && d.moved && (i == d.record || d.group && member) {
+			// preview only; no model mutation until release
+			offset := d.cell.Sub(d.origin)
+			r.Cell, r.Footprint = r.Cell.Add(offset), r.Footprint.Add(offset)
+			dragRefused = placing && f.Dragged && f.RefusedRecords[RecordRef{Kind: r.Kind, Index: r.Index}]
+		}
+		issue := !e.view.hideIssues && (r.Warning != "" || e.report.flagged[findingKey(r.Kind, r.Index)])
+		chosen := i == e.selected || member
+		if !r.Spatial || (!issue && !chosen && r.Marker == "") {
+			continue
+		}
+		wx, wy := e.cellCenter(r.Cell)
+		x, y := v.cam.WorldToScreen(wx, wy)
+		c := editorWarning
+		if chosen || r.Marker != "" && !issue {
+			c = editorGold
+		}
+		out = append(out, editorLine{float32(x - 5), float32(y), float32(x + 5), float32(y), c}, editorLine{float32(x), float32(y - 5), float32(x), float32(y + 5), c})
+		for _, cell := range r.LinkedCells {
+			wx, wy := e.cellCenter(cell)
+			tx, ty := v.cam.WorldToScreen(wx, wy)
+			out = append(out, editorLine{float32(x), float32(y), float32(tx), float32(ty), c})
+			out = append(out, e.cellBoxLines(image.Rectangle{Min: cell, Max: cell.Add(image.Pt(1, 1))}, c)...)
+		}
+		if chosen && !e.view.hideFootprints {
+			if dragRefused {
+				c = editorWarning
+			}
+			out = append(out, e.cellBoxLines(r.footprint(), c)...)
+		}
+	}
+	for _, cell := range e.reportCrosses() {
+		wx, wy := e.cellCenter(cell)
+		x, y := v.cam.WorldToScreen(wx, wy)
+		out = append(out, editorLine{float32(x - 5), float32(y), float32(x + 5), float32(y), editorGold}, editorLine{float32(x), float32(y - 5), float32(x), float32(y + 5), editorGold})
+	}
+	out = append(out, e.dropToolLines()...)
+	for _, cell := range e.dropMarkers() {
+		if e.view.hideDrops && !e.dropToolOn() {
+			break
+		}
+		wx, wy := e.cellCenter(cell)
+		x, y := v.cam.WorldToScreen(wx, wy)
+		for _, d := range [][4]float32{{-8, -8, 8, -8}, {8, -8, 8, 8}, {8, 8, -8, 8}, {-8, 8, -8, -8}, {-8, -8, 8, 8}, {-8, 8, 8, -8}} {
+			out = append(out, editorLine{float32(x) + d[0], float32(y) + d[1], float32(x) + d[2], float32(y) + d[3], editorCondition})
+		}
+	}
+	out = append(out, e.borderLines()...)
+	out = append(out, e.areaLines()...)
+	out = append(out, e.wizardAreaLines()...)
+	out = append(out, e.referenceMarkerLines()...)
+	out = append(out, e.brushMarkerLines()...)
+	out = append(out, e.groupMarkerLines()...)
+	out = append(out, e.marqueeLines()...)
+	return append(e.gridLines(), out...)
+}
+
+// cellBoxLines are the outlines, in c, of every map cell of r; a cell off the
+// map is not drawn.
+func (e *MapEditor) cellBoxLines(r image.Rectangle, c color.RGBA) []editorLine {
+	v := e.doc.Viewer
+	r = r.Intersect(image.Rect(0, 0, e.doc.Width, e.doc.Height))
+	var out []editorLine
+	for cy := r.Min.Y; cy < r.Max.Y; cy++ {
+		for cx := r.Min.X; cx < r.Max.X; cx++ {
+			verts := v.cellSpace().vertices(v.cam, cx, cy)
+			for _, edge := range [][2]int{{0, 1}, {1, 3}, {3, 2}, {2, 0}} {
+				a, b := verts[edge[0]], verts[edge[1]]
+				out = append(out, editorLine{a.DstX, a.DstY, b.DstX, b.DstY, c})
+			}
+		}
+	}
+	return out
+}
+
+func (e *MapEditor) Run() error {
+	ebiten.SetRunnableOnUnfocused(true)
+	ebiten.SetWindowClosingHandled(true)
+	ebiten.SetWindowTitle("Againrom Map Editor")
+	widgetkit.ApplyWindowRow(EditorWindow)
+	return ebiten.RunGame(&frameGuard{game: e})
+}
+
+// frameGuard is the one frame loop's recover: a panic in the editor's Update,
+// Draw or Layout becomes the error RunGame returns, with its message and
+// stack, so the program's failure report shows it and the exit code is not 0.
+// A panic in Draw cannot return, so the next Update returns it.
+type frameGuard struct {
+	game    ebiten.Game
+	failure error
+}
+
+func (g *frameGuard) catch(r any) {
+	if r != nil && g.failure == nil {
+		g.failure = fmt.Errorf("editor stopped by a panic: %v\n%s", r, debug.Stack())
+	}
+}
+
+func (g *frameGuard) Update() error {
+	if g.failure == nil {
+		func() {
+			defer func() { g.catch(recover()) }()
+			if err := g.game.Update(); err != nil {
+				g.failure = err
+			}
+		}()
+	}
+	return g.failure
+}
+
+func (g *frameGuard) Draw(screen *ebiten.Image) {
+	if g.failure != nil {
+		return
+	}
+	defer func() { g.catch(recover()) }()
+	g.game.Draw(screen)
+}
+
+func (g *frameGuard) Layout(w, h int) (int, int) {
+	if g.failure != nil {
+		return w, h
+	}
+	defer func() { g.catch(recover()) }()
+	return g.game.Layout(w, h)
+}
+
+// LayoutF passes the library's layout to the game's own LayoutF, which the
+// guard would otherwise hide.
+func (g *frameGuard) LayoutF(w, h float64) (lw, lh float64) {
+	lw, lh = max(w, 1), max(h, 1)
+	if g.failure != nil {
+		return lw, lh
+	}
+	defer func() { g.catch(recover()) }()
+	if l, ok := g.game.(ebiten.LayoutFer); ok {
+		return l.LayoutF(w, h)
+	}
+	iw, ih := g.game.Layout(int(lw), int(lh))
+	return float64(iw), float64(ih)
+}

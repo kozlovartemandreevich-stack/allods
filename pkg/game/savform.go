@@ -1,0 +1,965 @@
+package game
+
+import (
+	"againrom/pkg/rowtable"
+	"againrom/pkg/savedclass"
+	"encoding/binary"
+	"fmt"
+	"slices"
+	"strings"
+
+	"againrom/pkg/base"
+	"againrom/pkg/data"
+	"againrom/pkg/formats/sav"
+	"againrom/pkg/mapload"
+	"againrom/pkg/rules"
+	"againrom/pkg/secondshop"
+	"againrom/pkg/sim"
+)
+
+// savedForm is how one game writes one document kind: the records its
+// original reads, built from the engine's own document. The producer
+// applies it (ExportCurrentSave); a form whose records are the engine's own
+// is the identity form.
+type savedForm struct {
+	// records is the SAV profile whose record programmes and form rows the
+	// records take (sav.DocumentInProfile).
+	records *sav.Profile
+	// holders are the fields the profile's records hold that the engine's
+	// records keep elsewhere, each with its source, written in this order
+	// before the form rows.
+	holders []savedFormHolder
+	// keeps is what the profile's records hold that the World keeps; nil
+	// for a document with no World.
+	keeps func(w *sim.World, doc *sav.DocumentData) (sav.ProfileKeeps, error)
+	// tail writes the campaign tail after the state store; nil writes none.
+	tail func(s Snapshot) (*sav.SecondTail, error)
+	// players is each Player's tables in the profile's records; nil writes
+	// none.
+	players func(s Snapshot, w *sim.World, doc *sav.DocumentData, table *mapload.Table) (map[uint16]sav.PlayerKeep, error)
+	// leaf is that the engine's own document travels in the AgainromForm
+	// leaf, which a LOAD reads (DIV-4304).
+	leaf bool
+}
+
+// savedForms is a game's saved form of each document kind: missionRecord
+// and townRecord.
+type savedForms map[campaignRecordKind]savedForm
+
+// firstSavedForms: the first game's original reads the engine's own records.
+var firstSavedForms = savedForms{
+	missionRecord: {records: sav.FirstGame},
+	townRecord:    {records: sav.FirstGame},
+}
+
+// secondSavedForms: the second game's original reads its own records, and
+// the engine's own document travels beside them (DIV-4304, DIV-4350). A town
+// SAVE has no World (exportable refuses one), so its records keep nothing
+// from it.
+var secondSavedForms = savedForms{
+	missionRecord: {records: sav.SecondGame, holders: secondFormHolders, keeps: secondFormKeeps, tail: secondCampaignTail, players: secondPlayerTables, leaf: true},
+	townRecord:    {records: sav.SecondGame, holders: secondFormHolders, tail: secondCampaignTail, players: secondPlayerTables, leaf: true},
+}
+
+// savedFormRows are the games' saved forms by the name an edition's Save
+// field gives.
+var savedFormRows = rowtable.New("saved form", "Save",
+	rowtable.Row[savedForms]{Name: "rom1", Value: firstSavedForms}, rowtable.Row[savedForms]{Name: "rom2", Value: secondSavedForms})
+
+// editionSavedForms are the saved forms edition e names; a name without a
+// row panics. A SAVE's engine document is written in the records the game's
+// original reads by the row of the document's kind.
+func editionSavedForms(e base.Edition) savedForms { return savedFormRows.Of(e.Save) }
+
+// savedFormKind is the document kind a snapshot writes.
+func savedFormKind(s Snapshot) campaignRecordKind {
+	if s.Mission == 0 {
+		return townRecord
+	}
+	return missionRecord
+}
+
+// write is doc in the form's records, and whether the engine's own document
+// travels in the form's leaf: false, and doc, for the identity form.
+func (form savedForm) write(f *FrontEnd, s Snapshot, doc sav.DocumentData) (sav.DocumentData, bool, error) {
+	if form.records == nil {
+		return sav.DocumentData{}, false, fmt.Errorf("no saved form for the document kind")
+	}
+	if len(form.holders) != 0 {
+		if err := writeSecondTownHolders(&doc, form.holders, s, f.Table); err != nil {
+			return sav.DocumentData{}, false, err
+		}
+	}
+	var keeps sav.ProfileKeeps
+	var w *sim.World
+	if form.keeps != nil && len(s.World) != 0 {
+		w = new(sim.World)
+		err := w.UnmarshalBinary(s.World)
+		if err == nil {
+			keeps, err = form.keeps(w, &doc)
+		}
+		if err != nil {
+			return sav.DocumentData{}, false, err
+		}
+	}
+	if form.players != nil {
+		var err error
+		if keeps.Players, err = form.players(s, w, &doc, f.Table); err != nil {
+			return sav.DocumentData{}, false, err
+		}
+	}
+	out, formed, err := sav.DocumentInProfile(doc, form.records, keeps)
+	if err != nil {
+		return sav.DocumentData{}, false, err
+	}
+	if formed != form.leaf {
+		return sav.DocumentData{}, false, fmt.Errorf("the saved form's records and its engine leaf disagree")
+	}
+	if form.tail != nil {
+		if out.SecondTail, err = form.tail(s); err != nil {
+			return sav.DocumentData{}, false, err
+		}
+	}
+	return out, form.leaf, nil
+}
+
+// secondShopWord is the +0xc0 each Shop constructor stores; no read path
+// changes it in play (R2-ENGINE-2456).
+const secondShopWord = 10000000
+
+// secondFormKeeps is what the second game's records hold that a mission's
+// World keeps beside the engine's records: the word of each structure of a
+// Pointer kind, its action slot, by its Token key, the Inns, the Shops with
+// their word, the fog's owner gate for the session matrix's sight, the whole
+// relation for its stances, and each actor's command fields by its record's
+// key (secondCommands).
+func secondFormKeeps(w *sim.World, doc *sav.DocumentData) (sav.ProfileKeeps, error) {
+	keeps := sav.ProfileKeeps{
+		Sees:           w.RevealsOwner,
+		BuildingPlanes: w.BuildingCellPlanes,
+		SessionResults: w.ScriptRegistersBeyond(),
+		Stances:        w.Relations().Cells(),
+		CellOrder:      w.SavedCellOrder(),
+	}
+	if ex, ok := w.SessionExtras(); ok {
+		keeps.DiplomacyOwner = ex.DiplomacyOwner
+	}
+	actions, err := readCurrentActions(doc)
+	if err != nil {
+		return sav.ProfileKeeps{}, err
+	}
+	objects := map[sim.EntityID]uint16{}
+	if actions != nil {
+		for _, b := range actions.Bindings {
+			if _, seen := objects[b.ID]; !seen && !b.Structure && !b.Missing && b.Object != 0 {
+				objects[b.ID] = b.Object
+			}
+		}
+	}
+	keeps.CellFootprints = w.CellFootprints(savedRecordKeys(doc, objects))
+	for _, row := range w.SavedCellRecords() {
+		if row.HasEmbeddedKey {
+			if keeps.CellEmbeddedKeys == nil {
+				keeps.CellEmbeddedKeys = map[uint16]uint16{}
+			}
+			keeps.CellEmbeddedKeys[row.Cell] = row.EmbeddedKey
+		}
+	}
+	casters, err := virtualCasterRecords(w, doc)
+	if err != nil {
+		return sav.ProfileKeeps{}, err
+	}
+	keeps.Extra = casters
+	source, _, _ := w.SavedStructures()
+	live := w.Structures()
+	for _, st := range source {
+		at := slices.IndexFunc(live, func(l sim.Structure) bool { return l.ID == st.ID })
+		if at < 0 || savedStructureClass(st.Class) != "Building" {
+			continue
+		}
+		if word, ok := live[at].PointerWord(); ok {
+			if keeps.Pointers == nil {
+				keeps.Pointers = map[uint32]uint32{}
+			}
+			keeps.Pointers[st.SourceKey] = word
+		} else if built := w.BuiltClass(live[at].Kind); built == sim.VisitInn || st.Class == sim.SavedInn {
+			if keeps.Inns == nil {
+				keeps.Inns = map[uint32]uint32{}
+			}
+			keeps.Inns[st.SourceKey] = 0
+		} else if built == sim.VisitShop {
+			if keeps.Shops == nil {
+				keeps.Shops = map[uint32]uint32{}
+			}
+			keeps.Shops[st.SourceKey] = secondShopWord
+		}
+	}
+	keeps.Commands, err = secondCommands(w, doc)
+	return keeps, err
+}
+
+// secondCommands is each actor's kept command fields in w, by the Token
+// Identity of its record in doc: an order's blow record and stamp
+// (R2-ENGINE-845, R2-ENGINE-846), +0x94 the striker's record key, 0 when doc
+// holds no record of it; the range, post, area hits and a creature's
+// detection radius; and the block a LOAD held, each reference slot keyed by
+// the record it names now.
+func secondCommands(w *sim.World, doc *sav.DocumentData) (map[uint32]sav.CommandKeep, error) {
+	a, err := readCurrentActions(doc)
+	if err != nil || a == nil {
+		return nil, err
+	}
+	records := map[sim.EntityID]*sav.DocumentRecordData{}
+	for _, b := range a.Bindings {
+		if _, seen := records[b.ID]; !seen && !b.Structure && !b.Missing && b.Object != 0 && int(b.Object) <= len(doc.Objects) {
+			records[b.ID] = &doc.Objects[b.Object-1]
+		}
+	}
+	key := func(id sim.EntityID) uint32 {
+		r := records[id]
+		if r == nil {
+			return 0
+		}
+		v, _ := savedStructureValue(r, "Identity")
+		return v
+	}
+	_, orders, _ := w.SavedGroups()
+	byActor := map[sim.EntityID]sim.SavedActorOrder{}
+	for _, o := range orders {
+		byActor[o.Entity] = o
+	}
+	loaded := map[sim.EntityID]sim.SavedCommand{}
+	for _, row := range w.SavedCommands() {
+		loaded[row.Entity] = row
+	}
+	held := func(id sim.EntityID, row sim.SavedCommand) {
+		for _, ref := range row.Refs {
+			var to uint32
+			if ref.Spell == 0 {
+				to = key(ref.Entity)
+			} else if spells, ok := savedObjectRefs(records[id], "Spells"); ok {
+				if at := int(ref.Spell); at <= len(spells) && spells[at-1] != 0 && int(spells[at-1]) <= len(doc.Objects) {
+					to, _ = savedStructureValue(&doc.Objects[spells[at-1]-1], "This")
+				}
+			}
+			if to != 0 {
+				sav.PutCommandRef(row.Bytes, int(ref.Slot), to)
+			}
+		}
+	}
+	out := map[uint32]sav.CommandKeep{}
+	// A body in the dead list keeps what the LOAD held.
+	for id, row := range loaded {
+		e, entity := w.Entity(id)
+		if identity := key(id); identity != 0 && (!entity || row.Body && !e.Alive()) {
+			held(id, row)
+			out[identity] = sav.CommandKeep{Loaded: row.Bytes, Ordered: row.Ordered, Body: true}
+		}
+	}
+	for _, e := range w.EntityView() {
+		identity := key(e.ID)
+		if identity == 0 || out[identity].Body {
+			continue
+		}
+		c := sav.CommandKeep{Reach: e.Reach, Post: uint16(uint8(e.PostX)) | uint16(uint8(e.PostY))<<8}
+		c.AreaHits, c.CellMove = e.AreaHitCount, e.CellMoveWord
+		c.Range, _ = w.CommandRange(e.ID)
+		if records[e.ID].Class == "Unit" {
+			c.Detector = &e.SeeInvisible
+		}
+		o, ordered := byActor[e.ID]
+		c.Order = ordered
+		if k := o.Strike; k != (sim.SavedStrike{}) {
+			c.Struck, c.Stamp, c.Clock, c.Away = true, k.CommandStamp(), k.Clock, k.Away
+			if k.Attacker != 0 {
+				c.Striker = key(k.Attacker)
+			}
+		}
+		if row, ok := loaded[e.ID]; ok {
+			c.Loaded, c.Ordered, c.Posted = row.Bytes, row.Ordered, row.Posted
+			if k := o.Strike; c.Struck {
+				if !k.Stamped {
+					c.Stamp = binary.LittleEndian.Uint16(row.Bytes[0x16:])
+				}
+				if k.Held && k.Attacker == 0 && k.Clock == binary.LittleEndian.Uint32(row.Bytes[0x98:]) {
+					c.Striker = binary.LittleEndian.Uint32(row.Bytes[0x94:])
+				}
+			}
+			held(e.ID, row)
+		}
+		out[identity] = c
+	}
+	return out, nil
+}
+
+// savedFormHolder is a field a form's records hold that the engine's
+// records keep elsewhere, and the source the form writes it from.
+type savedFormHolder struct {
+	// class and field name the field of each record of the class.
+	class, field string
+	site         holderSite
+	// value is the field's value in the record at index i of the holding's
+	// document; false leaves the field as it is.
+	value func(h *formHolding, i int) (uint32, bool)
+	// text is a holderText field's text, as value is a value's.
+	text func(h *formHolding, i int) (string, bool)
+	// block is a holderRawBlock field's bytes.
+	block func(h *formHolding, i int) ([]byte, bool)
+	// records writes a holderRecords field's records.
+	records func(h *formHolding) error
+}
+
+type holderSite uint8
+
+const (
+	// holderFirstWord is a raw block's first DWORD; a record without the
+	// block refuses.
+	holderFirstWord holderSite = iota
+	// holderValue is a value every record of the class holds.
+	holderValue
+	// holderPresentValue is a value written where the record holds it.
+	holderPresentValue
+	// holderRecords is a reference slot the source fills with records, or
+	// the state leaves it writes.
+	holderRecords
+	// holderText is a text every record of the class holds.
+	holderText
+	// holderRawBlock is a raw block the source writes whole.
+	holderRawBlock
+)
+
+// formHolding is what the holders' sources read: the document being
+// formed, the snapshot, the installed table and the hero's record. keys is
+// each +4 a holder rewrote, the form's key by the engine's.
+type formHolding struct {
+	doc   *sav.DocumentData
+	s     Snapshot
+	table *mapload.Table
+	hero  uint16
+	// values are the current values of the actor each record index holds.
+	values map[int]sim.ActorValues
+	keys   map[uint32]uint32
+	// ownNames are the record indices whose name is the actor's own, not
+	// his identity's line.
+	ownNames map[int]bool
+	// items are the current items' rows.
+	items []currentOwnedObject
+}
+
+// secondFormHolders are the fields the second game's records hold that the
+// engine's records keep elsewhere.
+var secondFormHolders = []savedFormHolder{
+	{class: "Unit", field: "U148", site: holderValue, value: secondActorTemplateKey},
+	{class: "Human", field: "U148", site: holderValue, value: secondActorTemplateKey},
+	// R2-SESSION-352, R2-ENGINE-908: an original stores a companion with no
+	// name and shows his identity's npcnames line, which LOAD gives back.
+	{class: "Human", field: "Name", site: holderText, text: secondCompanionName},
+	// R2-ENGINE-652, R2-ENGINE-900: a creature whose Units row holds a
+	// knownSpells mask is a mage; the engine keeps that in the row (DIV-4560).
+	{class: "Unit", field: "U4C", site: holderValue, value: secondUnitMageFlags},
+	// R2-ENGINE-319, R2-ENGINE-320: the experience block opens with the main
+	// skill.
+	{class: "Human", field: "H1CC", site: holderFirstWord, value: secondMainSkillHeld},
+	// R2-ENGINE-320: template load alone writes a Human's +0x1c; every
+	// party Human of the originals' town files holds his row's value.
+	{class: "Human", field: "T1C", site: holderValue, value: secondRowExperienceHeld},
+	// R2-ENGINE-410: the bag constructor's insert index, which appends.
+	{class: "Human", field: "Inventory1C", site: holderPresentValue, value: secondBagIndex},
+	// DIV-4153: the campaign's bag in the hero's Inventory.
+	{class: "Human", field: "Inventory", site: holderRecords, records: secondCampaignBag},
+	// R2-ENGINE-772: a kill adds 1 to the owner's +0xa48 and to the victim's
+	// grade byte, so +0xa48 is the grade block's sum (DIV-4305).
+	{class: "Player", field: "F48", site: holderValue, value: secondPlayerKills},
+	// The first Player's raw 8 at +0x10 is the loaded file's, else zero
+	// (DIV-4305).
+	{class: "Player", field: "Raw10", site: holderRawBlock, block: secondPlayerRaw},
+	// An Effect holds the constructor's +0xe = 0 (R2-ENGINE-403); an Item
+	// constructor stores none, and the originals hold 0 in most.
+	{class: savedclass.EffectName, field: "T0E", site: holderValue, value: holderConstant(0)},
+	// A loaded piece takes its own word back below.
+	{class: "Armor", field: "T0E", site: holderValue, value: holderConstant(0)},
+	{class: "Weapon", field: "T0E", site: holderValue, value: holderConstant(0)},
+	{class: "Shield", field: "T0E", site: holderValue, value: holderConstant(0)},
+	{class: "Item", field: "T0E", site: holderValue, value: holderConstant(0)},
+	// R2-ENGINE-403: an Item holds its row at +0xc, from which LOAD
+	// rebuilds its descriptor; a magic item's ID names that row.
+	{class: "Item", field: "T0C", site: holderValue, value: secondMagicItemRow},
+	// R2-ENGINE-857: a mission's structure holds its map id plus 0x6000 at
+	// +4, the key the original finds a clicked structure by. A town holds
+	// no map structure.
+	{class: "Building", field: "RuntimeID", site: holderValue, value: secondStructureKey},
+	{class: "Outpost", field: "RuntimeID", site: holderValue, value: secondStructureKey},
+	{class: "Shop", field: "RuntimeID", site: holderValue, value: secondStructureKey},
+	// R2-ENGINE-156, R2-ENGINE-950: a mission's map-built creature or person
+	// holds its map id plus 0x6000 at +4, whoever owns it, the key the
+	// original's client builds its unit object under from the map
+	// (R2-ENGINE-615). The hero and the members carried into the mission
+	// keep their key (R2-SESSION-360).
+	{class: "Unit", field: "RuntimeID", site: holderValue, value: secondMapActorKey},
+	{class: "Human", field: "RuntimeID", site: holderValue, value: secondMapActorKey},
+	// R2-ENGINE-402: a bag's weight is the sum of its Items' unit weight
+	// times quantity.
+	{class: "Human", field: "Inventory20", site: holderPresentValue, value: secondBagWeight},
+	{field: "T0E", site: holderRecords, records: secondItemWords},
+	// R2-SESSION-322: a town file's selection holds the hero's +4.
+	{field: "Selection", site: holderRecords, records: secondTownSelection},
+	// R2-ENGINE-614, R2-SESSION-245: the selection and a projectile's
+	// target name an object by its +4.
+	{field: "RuntimeID", site: holderRecords, records: secondKeyEdges},
+}
+
+// secondStructureKey is a mission structure's +4: 0x6000 plus its map id, the
+// record's +8 (R2-ENGINE-857).
+func secondStructureKey(h *formHolding, i int) (uint32, bool) {
+	if h.s.Mission == 0 {
+		return 0, false
+	}
+	id, err := savedStructureValue(&h.doc.Objects[i], "T08")
+	if err != nil {
+		return 0, false
+	}
+	return h.rekeyed(i, 0x6000+id)
+}
+
+// secondMapActorKey is a mission actor's +4: 0x6000 plus its map id, the
+// record's +8, for an actor the map placed (+8 from 1 to 0x9fff, so that
+// the key fits the client's word), whoever owns it. The hero and a member
+// carried into the mission, whose map id a file's record gave him, were
+// not built from this map and keep their key.
+func secondMapActorKey(h *formHolding, i int) (uint32, bool) {
+	id, err := savedStructureValue(&h.doc.Objects[i], "T08")
+	if h.s.Mission == 0 || err != nil || id == 0 || id > 0x9fff || uint16(i+1) == h.hero {
+		return 0, false
+	}
+	for n := range h.s.CurrentPartyIDs {
+		if n < len(h.s.Party) && h.s.Party[n].Saved != nil && uint32(h.s.Party[n].Saved.MapUnitID) == id {
+			return 0, false
+		}
+	}
+	return h.rekeyed(i, 0x6000+id)
+}
+
+// rekeyed is key, record i's +4 in the form, noted by the record's engine
+// key for the leaves that name the record (secondKeyEdges).
+func (h *formHolding) rekeyed(i int, key uint32) (uint32, bool) {
+	if was, err := savedStructureValue(&h.doc.Objects[i], "RuntimeID"); err == nil && was != 0 && was != key {
+		if h.keys == nil {
+			h.keys = map[uint32]uint32{}
+		}
+		h.keys[was] = key
+	}
+	return key, true
+}
+
+// secondKeyEdges writes the form's key in the state leaves that name a
+// rekeyed record by its engine key: each entry of the selection and each
+// projectile's actiontarget.
+func secondKeyEdges(h *formHolding) error {
+	if len(h.keys) == 0 {
+		return nil
+	}
+	st := &h.doc.State
+	rekey := func(key uint32) uint32 {
+		if to, found := h.keys[key]; found {
+			return to
+		}
+		return key
+	}
+	if _, err := patchStateLeaf(st.RootKind, st.DirectoryRecords, st.ValueRecords, "/Objects/Selection", func(leaf *sav.CityStateValueData) error {
+		for n := 0; n+4 <= len(leaf.Bytes); n += 4 {
+			binary.LittleEndian.PutUint32(leaf.Bytes[n:], rekey(binary.LittleEndian.Uint32(leaf.Bytes[n:])))
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, record := range st.ValueRecords {
+		root, _ := splitStatePath(record.Path)
+		if len(root) < 3 || seen[root] || !stateRootMatches(st.RootKind, record.Path, "Prj"+root[3:]) {
+			continue
+		}
+		seen[root] = true
+		if _, err := patchStateLeaf(st.RootKind, st.DirectoryRecords, st.ValueRecords, "/Prj"+root[3:]+"/actiontarget", func(leaf *sav.CityStateValueData) error {
+			leaf.Int32 = int32(rekey(uint32(leaf.Int32)))
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// secondUnitMageFlags is a creature's +0x4c with the mage bit, 4, set when
+// its Units row's knownSpells mask makes it a mage (R2-ENGINE-652); without
+// the bit the original's LOAD keeps it from casting its book and casts its
+// weapon Spell only from a strike (R2-ENGINE-901, R2-ENGINE-902). Every other
+// bit, and the byte of any other creature, stays as the record holds it.
+func secondUnitMageFlags(h *formHolding, i int) (uint32, bool) {
+	r := &h.doc.Objects[i]
+	flags, err := savedStructureValue(r, "U4C")
+	if err != nil || h.table == nil {
+		return flags, false
+	}
+	row, err := savedStructureValue(r, "T0C")
+	if err != nil || !h.table.UnitMaskMage(int(row)) {
+		return flags, false
+	}
+	return flags | 4, true
+}
+
+func secondActorTemplateKey(h *formHolding, i int) (uint32, bool) {
+	r := &h.doc.Objects[i]
+	packed, err := savedStructureValue(r, "U148")
+	if err != nil {
+		return packed, false
+	}
+	v, present := h.values[i]
+	if present {
+		packed &= 0x00ffffff
+		if v.SuppressRewards {
+			packed |= 1 << 24
+		}
+		if v.KindWord != 0 {
+			return packed&^0xffff | uint32(v.KindWord), true
+		}
+	}
+	if uint16(packed) != 0 || h.table == nil {
+		return packed, true
+	}
+	// A town record has no actor: the hero's identity, else the word his
+	// row's constructor stores.
+	if r.Class == "Human" && uint16(i+1) == h.hero {
+		if id, ok := mapload.PartyIdentity(nativeCityHeroOf(h.s.Party), h.table); ok {
+			return packed | uint32(uint16(id)), true
+		}
+	}
+	row, err := savedStructureValue(r, "T0C")
+	if err != nil || row == 0 || row > 0xffff {
+		return packed, true
+	}
+	kind, _ := mapload.RowActorKind(r.Class == "Human", int(row), h.table)
+	return packed | uint32(kind), true
+}
+
+// secondCompanionName empties a companion's name that is his identity's line
+// and not his own.
+func secondCompanionName(h *formHolding, i int) (string, bool) {
+	r := &h.doc.Objects[i]
+	if h.table == nil || uint16(i+1) == h.hero || h.ownNames[i] {
+		return "", false
+	}
+	packed, err := savedStructureValue(r, "U148")
+	row, rowErr := savedStructureValue(r, "T0C")
+	if err != nil || rowErr != nil {
+		return "", false
+	}
+	id, ok := mapload.DecodePartyIdentity(packed, uint16(row), false, true, h.table)
+	if !ok || id-1 >= len(h.table.NPCNames) {
+		return "", false
+	}
+	at := slices.IndexFunc(r.Texts, func(v sav.DocumentTextData) bool { return v.Name == "Name" })
+	return "", at >= 0 && r.Texts[at].Value != "" && r.Texts[at].Value == h.table.NPCNames[id-1]
+}
+
+// ownName reports that the actor's record holds his own name: a companion's
+// loaded one, and that of a loaded actor outside the party, whose name no
+// line fills.
+func (a *currentActionData) ownName(id sim.EntityID) bool {
+	for _, rows := range [][]currentPartyMember{a.Party, a.Roster} {
+		for _, p := range rows {
+			if p.Entity == id && (p.Policy != nil || p.Member != nil) {
+				return p.restore().OwnName
+			}
+		}
+	}
+	return a.Values[id].SourceBound
+}
+
+// writeSecondTownHolders writes each holder's field in doc's records from
+// its source, in the holders' order.
+func writeSecondTownHolders(doc *sav.DocumentData, holders []savedFormHolder, s Snapshot, table *mapload.Table) error {
+	hero, err := secondTownHeroRecord(*doc)
+	if err != nil {
+		return err
+	}
+	h := &formHolding{doc: doc, s: s, table: table, hero: hero}
+	actions, err := readCurrentActions(doc)
+	if err != nil {
+		return err
+	}
+	if actions != nil {
+		h.items = actions.Ownership
+		h.values = make(map[int]sim.ActorValues)
+		for _, b := range actions.Bindings {
+			if v, present := actions.Values[b.ID]; present && !b.Structure && !b.Missing && b.Object != 0 {
+				h.values[int(b.Object)-1] = v
+			}
+			if !b.Structure && !b.Missing && b.Object != 0 && actions.ownName(b.ID) {
+				if h.ownNames == nil {
+					h.ownNames = map[int]bool{}
+				}
+				h.ownNames[int(b.Object)-1] = true
+			}
+		}
+	}
+	for _, holder := range holders {
+		if holder.site == holderRecords {
+			if err := holder.records(h); err != nil {
+				return err
+			}
+			continue
+		}
+		for i := range doc.Objects {
+			r := &doc.Objects[i]
+			if r.Class != holder.class {
+				continue
+			}
+			if holder.site == holderText {
+				if v, ok := holder.text(h, i); ok {
+					if err := savedStructureSetText(r, holder.field, v); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if holder.site == holderRawBlock {
+				if b, ok := holder.block(h, i); ok {
+					if err := savedStructureSetRaw(r, holder.field, b); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if _, err := savedStructureValue(r, holder.field); holder.site == holderPresentValue && err != nil {
+				continue
+			}
+			v, ok := holder.value(h, i)
+			if !ok {
+				continue
+			}
+			switch holder.site {
+			case holderFirstWord:
+				at := slices.IndexFunc(r.Raw, func(b sav.DocumentRawData) bool { return b.Name == holder.field })
+				if at < 0 || len(r.Raw[at].Bytes) < 4 {
+					return fmt.Errorf("%s record %d has no %s block", r.Class, i+1, holder.field)
+				}
+				block := slices.Clone(r.Raw[at].Bytes)
+				binary.LittleEndian.PutUint32(block, v)
+				mustSetRaw(r, holder.field, block)
+			case holderValue, holderPresentValue:
+				if err := savedStructureSetValue(r, holder.field, v); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func holderConstant(v uint32) func(*formHolding, int) (uint32, bool) {
+	return func(*formHolding, int) (uint32, bool) { return v, true }
+}
+
+// secondMainSkillHeld is a Human's main skill: his actor's; in a town
+// record, which has no actor, the party member's whose identity the record
+// holds. A record of neither built from a `_Hero` or `Start_` template holds
+// his largest school (R2-ENGINE-319); one built from another the Humanoid
+// initializer's 0.
+func secondMainSkillHeld(h *formHolding, i int) (uint32, bool) {
+	if v, present := h.values[i]; present {
+		return uint32(v.MainSkill), true
+	}
+	r := &h.doc.Objects[i]
+	if uint16(i+1) == h.hero {
+		return uint32(mapload.PartyMainSkill(nativeCityHeroOf(h.s.Party))), true
+	}
+	if key, err := savedStructureValue(r, "U148"); err == nil && h.table != nil {
+		for _, p := range h.s.Party {
+			if id, ok := mapload.PartyIdentity(p, h.table); ok && !p.StartingHero && uint16(id) == mapload.RecordKindWord(key) {
+				return uint32(mapload.PartyMainSkill(p)), true
+			}
+		}
+	}
+	if hero, ok := secondTemplateHero(r, h.table); ok {
+		return secondMainSkill(hero), true
+	}
+	return 0, true
+}
+
+// secondRowExperienceHeld is a Human's +0x1c from the Humans row his record
+// names (secondRowExperience): the hero's, and in a town every member's. A
+// mission's other Human keeps his field.
+func secondRowExperienceHeld(h *formHolding, i int) (uint32, bool) {
+	if uint16(i+1) != h.hero && h.s.Mission != 0 {
+		return 0, false
+	}
+	row, err := savedStructureValue(&h.doc.Objects[i], "T0C")
+	if err != nil {
+		return 0, false
+	}
+	return secondRowExperience(h.table, row)
+}
+
+// secondRowExperience is a Human's +0x1c: trunc(0.01 x the experience of his
+// Humans row's school skills), which template load writes before the chosen
+// skill and nothing rewrites (R2-ENGINE-320, R2-SESSION-144). A row's -1
+// keeps the constructor's 0.
+func secondRowExperience(t *mapload.Table, row uint32) (uint32, bool) {
+	if t == nil || t.Humans == nil || row == 0 || int(row) >= t.Humans.Len() {
+		return 0, false
+	}
+	d, err := data.NewHumanDef(t.Humans.EntryName(int(row)), t.Humans.EntryParams(int(row)))
+	if err != nil {
+		return 0, false
+	}
+	var sum int64
+	for s := data.SkillBlade; s < data.SkillSlots; s++ {
+		sum += int64(data.SkillXPFor(max(0, d.Skill[s])))
+	}
+	return uint32(0.01 * float64(sum)), true
+}
+
+// localSecondPlayer reports that record i is the local Player's, the one whose
+// Participant word is 0.
+func localSecondPlayer(h *formHolding, i int) bool {
+	v, err := savedStructureValue(&h.doc.Objects[i], "Participant")
+	return err == nil && v == 0
+}
+
+// secondPlayerKills is the local Player's +0xa48: every counted kill of a
+// victim outside class 0x21..0x3f adds 1 to it with no cap, while the
+// victim's grade byte rises only below 14 (R2-ENGINE-772). It is the kill
+// count of the record the grade block comes from. In the 26 original files
+// read it equals the sum of that block. Any other Player holds the
+// constructor's 0.
+func secondPlayerKills(h *formHolding, i int) (uint32, bool) {
+	if !localSecondPlayer(h, i) {
+		return 0, true
+	}
+	_, kills, err := secondKillRecord(&h.doc.Objects[i], h.table)
+	if kept := h.keptRecords(); kept != nil && kept.Kills != nil && h.table != nil && h.table.Units != nil {
+		kills += kept.Kills.Total - kept.Kills.counted(h.table)
+	}
+	return kills, err == nil
+}
+
+// secondPlayerRaw is the local Player's raw 8 at +0x10, which no current state
+// and no claim produces: the loaded file's, else the zero a new Player holds
+// (R2-ENGINE-675).
+func secondPlayerRaw(h *formHolding, i int) ([]byte, bool) {
+	if !localSecondPlayer(h, i) || h.s.second.Kept == nil {
+		return nil, false
+	}
+	raw := h.s.second.Kept.PlayerRaw
+	return raw, len(raw) == 8
+}
+
+// secondTownSelection writes a town file's selection as the loaded town's,
+// else as the hero's +4: the original's town files hold that one key in ten
+// of eleven (R2-SESSION-322). A mission's selection is the client's.
+func secondTownSelection(h *formHolding) error {
+	if h.s.Mission != 0 || h.hero == 0 {
+		return nil
+	}
+	key, err := savedStructureValue(&h.doc.Objects[h.hero-1], "RuntimeID")
+	if err != nil || key == 0 {
+		return nil
+	}
+	entries := binary.LittleEndian.AppendUint32(nil, key)
+	if kept := h.keptRecords(); kept != nil && kept.Selected != nil {
+		entries = nil
+		for _, member := range kept.Selected.Members {
+			if i := h.memberRecord(member); i >= 0 {
+				if key, err := savedStructureValue(&h.doc.Objects[i], "RuntimeID"); err == nil && key != 0 {
+					entries = binary.LittleEndian.AppendUint32(entries, key)
+				}
+			}
+		}
+	}
+	st := &h.doc.State
+	_, err = patchStateLeaf(st.RootKind, st.DirectoryRecords, st.ValueRecords, "/Objects/Selection", func(leaf *sav.CityStateValueData) error {
+		if len(leaf.Bytes) == 0 {
+			leaf.Bytes = entries
+		}
+		return nil
+	})
+	return err
+}
+
+// secondCampaignBag writes the items the campaign's party carries as the
+// hero's bag.
+func secondCampaignBag(h *formHolding) error {
+	bag := savedBagView(h.s.second.Party)
+	if len(bag.CarriedItems) == 0 {
+		return nil
+	}
+	return writeSecondTownBag(h, bag)
+}
+
+// secondMagicItemRow is the row a magic Item's ID names; false for an Item
+// that is not magic.
+func secondMagicItemRow(h *formHolding, i int) (uint32, bool) {
+	code, err := savedStructureValue(&h.doc.Objects[i], "F40")
+	if err != nil {
+		return 0, false
+	}
+	row, ok := secondshop.MagicRow(uint16(code))
+	return uint32(row), ok
+}
+
+// secondBagWeight is the weight of a Human's bag: its Inventory's Items.
+func secondBagWeight(h *formHolding, i int) (uint32, bool) {
+	var weight uint32
+	for _, slot := range h.doc.Objects[i].RefSlots {
+		if slot.Name != "Inventory" {
+			continue
+		}
+		for _, ref := range slot.Objects {
+			if ref == 0 || int(ref) > len(h.doc.Objects) {
+				continue
+			}
+			unit, errW := savedStructureValue(&h.doc.Objects[ref-1], "F4A")
+			count, errC := savedStructureValue(&h.doc.Objects[ref-1], "F42")
+			if errW == nil && errC == nil {
+				weight += uint32(int16(unit)) * count
+			}
+		}
+	}
+	if kept := h.keptBag(i); kept != nil {
+		weight += kept.Excess
+	}
+	return weight, true
+}
+
+// writeSecondTownBag writes the campaign's bag as Item records after the
+// hero record's Inventory, each owned by the hero's Player (R2-ENGINE-403).
+func writeSecondTownBag(h *formHolding, bag mapload.PartyMember) error {
+	doc, hero, table := h.doc, h.hero, h.table
+	projection, err := newCityObjectProjection(nil, []mapload.PartyMember{bag}, table)
+	if err != nil {
+		return err
+	}
+	keys, err := reserveCurrentCityDocumentKeys(*doc, projection.graph, 65536)
+	if err != nil {
+		return err
+	}
+	b := generatedDocumentBuilder{doc: *doc, table: table, reservedKeys: keys}
+	// The actions the emit records describe the bag's records; the engine's
+	// own document carries the bag, so they are not written.
+	var actions currentActionData
+	if err := projection.emit(&b, &actions); err != nil {
+		return err
+	}
+	pack, err := projection.appendPack(&b, hero, bag.ID)
+	if err != nil {
+		return err
+	}
+	owner, err := savedStructureValue(&b.doc.Objects[hero-1], "Reference")
+	if err != nil {
+		return err
+	}
+	for _, ref := range pack {
+		if ref != 0 {
+			mustSetValue(&b.doc.Objects[ref-1], "Reference", owner)
+		}
+	}
+	var moved []uint16
+	if *doc, moved, err = sav.ReindexDocumentData(b.doc); err != nil {
+		return err
+	}
+	h.items = append(slices.Clone(h.items), actions.Ownership...)
+	for i := range h.items {
+		if int(h.items[i].Object) < len(moved) {
+			h.items[i].Object = moved[h.items[i].Object]
+		}
+	}
+	return nil
+}
+
+// secondTownHeroRecord is the record of the Human the first Player names as
+// its hero.
+func secondTownHeroRecord(doc sav.DocumentData) (uint16, error) {
+	if len(doc.Players) == 0 || doc.Players[0] == 0 || int(doc.Players[0]) > len(doc.Objects) {
+		return 0, fmt.Errorf("second-game town records name no Player")
+	}
+	hero, err := savedStructureValue(&doc.Objects[doc.Players[0]-1], "Hero")
+	if err != nil {
+		return 0, err
+	}
+	for i := range doc.Objects {
+		if doc.Objects[i].Class != "Human" {
+			continue
+		}
+		if id, err := savedStructureValue(&doc.Objects[i], "Identity"); err == nil && id == hero {
+			return uint16(i + 1), nil
+		}
+	}
+	return 0, fmt.Errorf("second-game town records hold no hero")
+}
+
+// secondMainSkill is the main skill of a hero built from a `_Hero` or
+// `Start_` template: the school whose skill is largest, the first of equal
+// ones (R2-ENGINE-319, R2-ENGINE-320; DIV-4305).
+func secondMainSkill(h data.Hero) uint32 {
+	return uint32(rules.MainSkill(h.Skill))
+}
+
+// secondTemplateHero is the skill levels of a Human record whose Humans row
+// is a `_Hero` or `Start_` template (R2-ENGINE-319), read from its own skill
+// block.
+func secondTemplateHero(r *sav.DocumentRecordData, table *mapload.Table) (data.Hero, bool) {
+	row, err := savedStructureValue(r, "T0C")
+	if err != nil || table == nil || table.Humans == nil || row == 0 || int(row) >= table.Humans.Len() {
+		return data.Hero{}, false
+	}
+	if name := table.Humans.EntryName(int(row)); !strings.Contains(name, "_Hero") && !strings.Contains(name, "Start_") {
+		return data.Hero{}, false
+	}
+	at := slices.IndexFunc(r.Raw, func(v sav.DocumentRawData) bool { return v.Name == "UA6" })
+	if at < 0 || len(r.Raw[at].Bytes) != 24 {
+		return data.Hero{}, false
+	}
+	var h data.Hero
+	for i := range data.SkillSlots {
+		h.Skill[i] = int32(binary.LittleEndian.Uint16(r.Raw[at].Bytes[2+2*i:]))
+	}
+	return h, true
+}
+
+// secondCampaignTail is the campaign tail of a town or mission SAVE: the
+// scenario bank, the shop records, the availability list and the current
+// location's ordinal (R2-SESSION-021, R2-SESSION-155); a mission's bank is
+// its World's live one (R2-SESSION-031). The pair
+// list is the loaded tail's, else the [[1,1]] every original town holds. A
+// location's 16 bytes are its catalogue point's, and no match writes ordinal 0
+// (R2-SESSION-032). The two words after the pair list are the snapshot's Hall
+// words (R2-SESSION-384). The nine client buffers are the loaded tail's (DIV-4306).
+func secondCampaignTail(s Snapshot) (*sav.SecondTail, error) {
+	c := s.second
+	t := &sav.SecondTail{Bank: c.Bank, Pairs: slices.Clone(secondNewPairs)}
+	if s.liveBank != nil {
+		t.Bank = *s.liveBank
+	}
+	if c.Kept != nil {
+		t.Pairs, t.PairTail = slices.Clone(c.Kept.Pairs), c.Kept.PairTail
+	}
+	records := secondshop.NewGameRecords
+	if c.Shop != nil {
+		records = c.Shop.Records
+	}
+	for l, record := range records {
+		for k, cell := range record {
+			t.Shops[l][k] = sav.SecondShopCell(cell)
+		}
+	}
+	if c.Kept != nil {
+		copy(t.Buffers[:], cloneSecondCells(c.Kept.Cells))
+	}
+	current := max(0, slices.Index(c.Available, c.Current))
+	for _, l := range c.Available {
+		t.Locations = append(t.Locations, sav.SecondLocation{ID: uint32(l.ID), Kind: uint32(l.Kind), Raw: secondCatalogRaw(l)})
+	}
+	t.Current = uint32(current)
+	return t, nil
+}

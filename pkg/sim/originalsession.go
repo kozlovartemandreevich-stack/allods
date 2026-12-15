@@ -1,0 +1,186 @@
+package sim
+
+import (
+	"encoding/binary"
+	"fmt"
+
+	"againrom/pkg/scriptprofile"
+)
+
+type SessionExtras struct {
+	DiplomacyOwner uint32
+	FlagA48        uint8
+	FlagA49        uint8
+	Counter        uint32
+	OutcomeMid     uint32
+}
+
+// OriginalSession is the supported canonical state imported from an original
+// mid-mission save. The Player outcome is independent of the session counters:
+// primary-hero loss can report failure without a LOSE increment (SAV-FLAG-027).
+//
+// Registers is the file's own hundred trigger-result slots (SAV-SESS-031,
+// TRIG-STORE-002); ImportOriginalSession restores it at the point the
+// original does, before the constant half of the trigger rebuild presets
+// over it (TRIG-SAVE-008, MISSION-SLOT-008 — see presetRegisters and
+// docs/1130/story.md for the per-slot-class outcome). RawHead and RawMid are
+// the two session spans SAV-SESS-031 locates but promotes no meaning for;
+// they are carried opaquely and never interpreted.
+type OriginalSession struct {
+	HasClock       bool
+	Clock          SessionClock
+	Registers      [scriptRegisters]int32
+	WideRegisters  []int32
+	TriggerLatches []byte
+	RawHead        [sessionRawHeadLen]byte
+	RawMid         [sessionRawMidLen]byte
+	Diplomacy      []byte
+	Won, Lost      uint32
+	Outcome        Outcome
+	DiplomacyOwner uint32
+	FlagA48        uint8
+	FlagA49        uint8
+	SessionCounter uint32
+	OutcomeMid     uint32
+}
+
+// ValidateOriginalSession checks the whole foreign handoff without changing a
+// world. It is exported so a game-level load can reject a malformed session
+// before it commits any front-end state; ImportOriginalSession repeats the same
+// validation at the mutation boundary rather than trusting its caller.
+//
+// Registers, RawHead and RawMid have no check here BY DESIGN: they are fixed
+// arrays, so there is no length to police, and every signed int32 or byte
+// pattern is a value the original file can legitimately hold.
+func ValidateOriginalSession(s OriginalSession) error {
+	if !s.HasClock && s.Clock != (SessionClock{}) {
+		return fmt.Errorf("sim: absent original session clock carries state")
+	}
+	if !s.Outcome.defined() {
+		return fmt.Errorf("sim: original Player outcome %d is not defined", s.Outcome)
+	}
+	if len(s.WideRegisters) != 0 && len(s.WideRegisters) != scriptprofile.SecondRegisters-scriptRegisters {
+		return fmt.Errorf("sim: original session carries %d wide register(s), want 0 or %d",
+			len(s.WideRegisters), scriptprofile.SecondRegisters-scriptRegisters)
+	}
+	if len(s.TriggerLatches) != scriptLatches {
+		return fmt.Errorf("sim: original session carries %d trigger latch byte(s), want %d",
+			len(s.TriggerLatches), scriptLatches)
+	}
+	for i, v := range s.TriggerLatches {
+		if v != 0 && v != 1 {
+			return fmt.Errorf("sim: original session trigger latch %d is %d, want 0 or 1", i, v)
+		}
+	}
+	if _, err := NewRelations(s.Diplomacy); err != nil || len(s.Diplomacy) == 0 {
+		return fmt.Errorf("sim: original session carries %d diplomacy byte(s), which is no game's square",
+			len(s.Diplomacy))
+	}
+	return nil
+}
+
+// ImportOriginalSession replaces registers, latches, diplomacy, counters, the
+// two raw spans and the supplied clock pair transactionally. All inputs are
+// validated before any assignment, so an error leaves canonical state
+// unchanged. An absent clock is a partial handoff from an older caller, not
+// an instruction to reset a world's clock.
+//
+// The trigger programme is not rebuilt: a mission is first compiled from its
+// map — which runs presetRegisters once, over the map's own constants — and
+// then this method overlays the saved session on top of that, including a
+// second presetRegisters call. TRIG-SAVE-008 (corrected) orders the original
+// the other way — restore, then rebuild — but the two are equivalent for
+// every slot presetRegisters ever touches, since it only ever assigns a
+// constant node's own compiled value, never a value read off any other
+// slot; running it again after the copy lands each constant slot on the
+// value a real rebuild would have given it, which is exactly the value it
+// already holds from THIS world's own compile. See presetRegisters and
+// docs/1130/story.md for the outcome by slot class.
+func (w *World) ImportOriginalSession(s OriginalSession) error {
+	if w == nil {
+		return fmt.Errorf("sim: import original session into a nil world")
+	}
+	if err := ValidateOriginalSession(s); err != nil {
+		return err
+	}
+	if len(s.WideRegisters) != 0 && (w.script.Extended() || len(s.WideRegisters) != len(w.scriptVars)) {
+		return fmt.Errorf("sim: original session carries %d wide register(s), world holds %d",
+			len(s.WideRegisters), len(w.scriptVars))
+	}
+	var latches [scriptLatches]byte
+	copy(latches[:], s.TriggerLatches)
+	relations, err := NewRelations(s.Diplomacy)
+	if err != nil {
+		return err
+	}
+	// The session is the World's game's square. A first-game square given to
+	// a wider World, the engine document's, replaces that square and keeps the
+	// World's other cells, which the current policy carries.
+	switch {
+	case relations.Width() == w.players():
+		relations = relations.materialised()
+	case relations.Width() == firstWidth:
+		relations = w.relations.sized(w.players()).withSquare(relations)
+	default:
+		return fmt.Errorf("sim: original session diplomacy is %d Players wide, world holds %d",
+			relations.Width(), w.players())
+	}
+
+	// The only mutation point: no validation or allocation follows it.
+	w.registers = s.Registers
+	if len(s.WideRegisters) != 0 {
+		copy(w.scriptVars, s.WideRegisters)
+	}
+	w.presetRegisters()
+	w.latches = latches
+	w.relations = relations
+	w.won, w.lost, w.outcome = s.Won, s.Lost, s.Outcome
+	w.rawSessionHead, w.rawSessionMid = s.RawHead, s.RawMid
+	if w.game.sessionFields {
+		w.sessionExtras = SessionExtras{
+			DiplomacyOwner: s.DiplomacyOwner,
+			FlagA48:        s.FlagA48,
+			FlagA49:        s.FlagA49,
+			Counter:        s.SessionCounter,
+			OutcomeMid:     s.OutcomeMid,
+		}
+	}
+	if s.HasClock {
+		w.hasSessionClock = true
+		w.tick, w.fullTick = uint64(s.Clock.SubTick), s.Clock.FullTick
+	}
+	return nil
+}
+
+func (w *World) SessionExtras() (SessionExtras, bool) {
+	return w.sessionExtras, w.game.sessionFields
+}
+
+func (w *World) advanceSessionTimer() {
+	h := &w.rawSessionHead
+	freq := binary.LittleEndian.Uint64(h[16:24])
+	if freq == 0 {
+		freq = 10000000
+		binary.LittleEndian.PutUint64(h[16:24], freq)
+	}
+	div := binary.LittleEndian.Uint32(h[32:36])
+	if div == 0 {
+		div = uint32(freq / 1000)
+		if div == 0 {
+			div = 1
+		}
+		binary.LittleEndian.PutUint32(h[32:36], div)
+	}
+	step := uint64(div)
+	if step == 0 {
+		step = 1
+	}
+	start := binary.LittleEndian.Uint64(h[8:16]) + step
+	stop := start + step
+	ticks := uint32(stop - start)
+	ms := ticks / div
+	binary.LittleEndian.PutUint64(h[0:8], start)
+	binary.LittleEndian.PutUint64(h[8:16], stop)
+	binary.LittleEndian.PutUint32(h[24:28], ticks)
+	binary.LittleEndian.PutUint32(h[28:32], ms)
+}

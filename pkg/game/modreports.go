@@ -1,0 +1,330 @@
+package game
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"againrom/pkg/locale"
+	"againrom/pkg/mod"
+	"againrom/pkg/town"
+	"againrom/pkg/ui"
+)
+
+// modReportStore is the campaign's reports of mod missions, keyed by the mod
+// that declares the mission, each list ascending by mission (DIV-5771). A
+// win of a mission whose row names a report adds it waiting; the town's talk
+// room plays a waiting report once and marks it played. It lives on the
+// Town for one campaign run beside the globals store, and the mod mark
+// writes it as reports. The store is replaced whole and never edited in
+// place, so a copied Town keeps its own.
+type modReportStore map[string][]modReport
+
+// modReport is one mission's report: the mission and whether it played; or,
+// with Talk set and Mission 0, the played mark of a tavern row that talks
+// once (DIV-6103), Talk its row key. A list holds its talks first, ascending
+// by Talk, then its missions.
+type modReport struct {
+	Mission int    `json:"mission,omitempty"`
+	Talk    string `json:"talk,omitempty"`
+	Played  bool   `json:"played,omitempty"`
+}
+
+// onceKey is the played mark's key of once row r: its row key.
+func onceKey(r town.OfferRow) string { return town.TavernTable.Key(r).String() }
+
+// heard is the store with once row r of mod modID played.
+func (s modReportStore) heard(modID string, r town.OfferRow) modReportStore {
+	key := onceKey(r)
+	list := s[modID]
+	at, held := slices.BinarySearchFunc(list, key, func(r modReport, key string) int {
+		if r.Talk == "" {
+			return 1
+		}
+		return strings.Compare(r.Talk, key)
+	})
+	if held || modID == "" {
+		return s
+	}
+	out := maps.Clone(s)
+	if out == nil {
+		out = modReportStore{}
+	}
+	out[modID] = slices.Insert(slices.Clone(list), at, modReport{Talk: key, Played: true})
+	return out
+}
+
+// wasHeard reports that once row r of mod modID has played.
+func (s modReportStore) wasHeard(modID string, r town.OfferRow) bool {
+	key := onceKey(r)
+	return slices.ContainsFunc(s[modID], func(m modReport) bool { return m.Talk == key })
+}
+
+// waiting is the store with mission n of modID waiting; a mission it already
+// holds, waiting or played, leaves it as it is.
+func (s modReportStore) waiting(modID string, n int) modReportStore {
+	list := s[modID]
+	at, held := slices.BinarySearchFunc(list, n, func(r modReport, n int) int { return r.Mission - n })
+	if held || modID == "" || n <= 0 {
+		return s
+	}
+	out := maps.Clone(s)
+	if out == nil {
+		out = modReportStore{}
+	}
+	out[modID] = slices.Insert(slices.Clone(list), at, modReport{Mission: n})
+	return out
+}
+
+// played is the store with mission n of modID played.
+func (s modReportStore) played(modID string, n int) modReportStore {
+	i := slices.IndexFunc(s[modID], func(r modReport) bool { return r.Mission == n })
+	if i < 0 {
+		return s
+	}
+	out := maps.Clone(s)
+	list := slices.Clone(s[modID])
+	list[i].Played = true
+	out[modID] = list
+	return out
+}
+
+// modReportRef names a waiting report: the mod and the mission.
+type modReportRef struct {
+	mod     string
+	mission int
+}
+
+// waitingReports are the waiting reports by mod name, then mission.
+func (s modReportStore) waitingReports() []modReportRef {
+	var out []modReportRef
+	for _, id := range slices.Sorted(maps.Keys(s)) {
+		for _, r := range s[id] {
+			if !r.Played && r.Talk == "" {
+				out = append(out, modReportRef{id, r.Mission})
+			}
+		}
+	}
+	return out
+}
+
+// mark is the store as the mod mark writes it: nil when it holds no report,
+// so a campaign without reports writes the mark it wrote before.
+func (s modReportStore) mark() modReportStore {
+	if len(s) == 0 {
+		return nil
+	}
+	return s
+}
+
+// markedReports reads the mod mark's reports back into a store. A mod key that
+// is empty, an empty list, a mission outside 1..65535 or out of ascending
+// order, or a talk that is not played, names a mission, or stands after a
+// mission or out of ascending order is refused.
+func markedReports(m modReportStore) (modReportStore, error) {
+	for id, list := range m {
+		if id == "" || len(list) == 0 {
+			return nil, fmt.Errorf("the mod mark holds %d reports under mod %q", len(list), id)
+		}
+		prior, talk := 0, ""
+		for _, r := range list {
+			if r.Talk != "" {
+				if !r.Played || r.Mission != 0 || prior != 0 || r.Talk <= talk {
+					return nil, fmt.Errorf("the mod mark's talk %q of mod %q is not played, names mission %d, or is out of order", r.Talk, id, r.Mission)
+				}
+				talk = r.Talk
+				continue
+			}
+			if r.Mission <= prior || r.Mission > mod.MaxMissionNumber {
+				return nil, fmt.Errorf("the mod mark's report of mission %d of mod %q is outside 1..%d or out of order", r.Mission, id, mod.MaxMissionNumber)
+			}
+			prior = r.Mission
+		}
+	}
+	if len(m) == 0 {
+		return nil, nil
+	}
+	return m, nil
+}
+
+// carryModReport keeps a waiting report on the town when the won mission's
+// mod row names one.
+func carryModReport(c carrierTown) error {
+	if c.t != nil && c.won != nil && c.won.Report != "" {
+		c.t.reports = c.t.reports.waiting(c.won.Mod, c.won.Number)
+	}
+	return nil
+}
+
+// hearOnce marks the live chapter's tavern row of npc and mission played
+// when it talks once.
+func (t *Town) hearOnce(npc, mission int) {
+	if r, ok := t.camp.chapterRow(t.ChapterData().Mission, TownTavern, npc, mission); ok && r.Once {
+		t.reports = t.reports.heard(r.Talk.Mod, r)
+	}
+}
+
+// restoreModReports puts a Snapshot's reports on the town.
+func restoreModReports(c carrierTown) error {
+	c.t.reports = c.s.reports
+	return nil
+}
+
+// playMissionReport plays, as room is entered, the first waiting report whose
+// mission row names the room's page as its place, or names no place, through
+// the one town talk, and marks it played: the report plays once and loads no
+// map. A report whose mod is not active now waits.
+func (t *townScreen) playMissionReport(room string) {
+	home, d := t.sess.Town, t.townDescription()
+	if home == nil || d == nil || len(home.reports) == 0 {
+		return
+	}
+	r := d.Room(room)
+	if r == nil || !slices.Contains(mod.ReportPlaces, r.Page) {
+		return
+	}
+	missions := tableMissions(t.in.Table)
+	for _, w := range home.reports.waitingReports() {
+		m := home.missionIdentity(w.mission, missions).mapMission()
+		if m == nil || m.Mod != w.mod || m.Report == "" || m.ReportPlace != "" && m.ReportPlace != r.Page {
+			continue
+		}
+		giver := reportGiverOf(t.campaignTown().giverRows(), w.mission)
+		payload, voices, ok := t.reportTalk(*m, giver)
+		if !ok {
+			continue
+		}
+		req := innTalkRequest{building: TownTavern, plain: true, loaded: true, payload: payload, voices: voices, giver: giver}
+		if _, opened := t.startInnTalk(t.innProfile(), req); opened {
+			home.reports = home.reports.played(w.mod, w.mission)
+			return
+		}
+	}
+}
+
+// giverRow is one talk row a town's campaign offers a report giver from: the
+// NPC, the mission its talk is about, and whether the row is shown in the
+// party's town.
+type giverRow struct {
+	npc, mission int
+	shown        bool
+}
+
+// reportGiverOf is the one report giver builder: the NPC of the first of
+// rows that is shown and offers mission n; 0 for none.
+func reportGiverOf(rows []giverRow, n int) int {
+	for _, r := range rows {
+		if r.mission == n && r.npc > 0 && r.shown {
+			return r.npc
+		}
+	}
+	return 0
+}
+
+// giverRows are the chapter's tavern pairs, which the offer builder admits
+// by stage whatever is won, kept to the party's town as the tavern seats are.
+func (c chapterTownCampaign) giverRows() []giverRow {
+	home := c.t.sess.Town
+	if home == nil {
+		return nil
+	}
+	ch := home.camp.chapter(home.ChapterData().Mission)
+	var out []giverRow
+	for i := range min(len(ch.Inn), len(ch.InnNPC)) {
+		npc := ch.InnNPC[i]
+		out = append(out, giverRow{npc: home.tavernTalker(npc, ch.Inn[i]), mission: ch.Inn[i], shown: npc > 0 && home.tavernHere(npc, ch.Inn[i])})
+	}
+	return out
+}
+
+// giverRows are the inn's mission rows without a place that the offer
+// builder admits over the campaign's state with the won missions left out.
+func (c destinationTownCampaign) giverRows() []giverRow {
+	s := c.bank()
+	if s == nil {
+		return nil
+	}
+	at := s.offerState()
+	at.won = nil
+	var out []giverRow
+	for _, o := range innOffers(s.offerRows(), at) {
+		out = append(out, giverRow{npc: o.npc, mission: o.topic, shown: o.kind == town.OfferMission && o.place == ""})
+	}
+	return out
+}
+
+// reportTalk is m's report dialogue as a talk text of the install: one part
+// per page, its speaker the page's or, on a page naming none, giver's when
+// it is not 0, its words the page's in the install's language for the
+// party's hero, encoded into the install's bytes; and the pages' voices by
+// part, nil when no page has one.
+func (t *townScreen) reportTalk(m mod.Mission, giver int) ([]byte, []string, bool) {
+	pages, err := m.ReportPages()
+	if err != nil {
+		return nil, nil, false
+	}
+	return t.pagesTalk(pages, giver, 0)
+}
+
+// rowTalk is the talk of the live chapter's tavern row of npc when the row
+// names a dialogue of its mod's own folder: its pages through pagesTalk, a
+// page naming no speaker said by the row's speaker record or else by npc,
+// and the reward of the mission the
+// row gives closing the last page. Any other row answers false.
+func (t *townScreen) rowTalk(b TownBuilding, offer TownOffer, npc int) ([]byte, []string, bool) {
+	home := t.sess.Town
+	if b != TownTavern || home == nil {
+		return nil, nil, false
+	}
+	r, ok := home.camp.chapterRow(home.ChapterData().Mission, TownTavern, npc, offer.Mission)
+	if !ok || r.Talk.Name == "" || home.camp.Towns == nil {
+		return nil, nil, false
+	}
+	pages, err := mod.DialoguePages(mod.ModDialogs, home.camp.Towns.dialogues[r.Talk.Mod], mod.PageRef{Key: "talk", Name: r.Talk.Name})
+	if err != nil {
+		return nil, nil, false
+	}
+	reward := 0
+	if r.Kind == town.OfferMission {
+		reward = home.campaignPayment(r.Topic)
+	}
+	return t.pagesTalk(pages, cmp.Or(r.Speaker, npc), reward)
+}
+
+// pagesTalk is the one builder of a talk of dialogue pages, a mission
+// report's and a tavern row's: one part per page, its speaker the page's
+// or, on a page naming none, giver's when it is not 0, its words the page's
+// in the install's language for the party's hero, and a positive reward's
+// line (ui.PaymentLine) closing the last page, encoded into the install's
+// bytes; and the pages' voices by part, nil when no page has one.
+func (t *townScreen) pagesTalk(pages []mod.DialogueNode, giver, reward int) ([]byte, []string, bool) {
+	if len(pages) == 0 || t.in.Archives == nil || t.in.Archives.Containers == nil {
+		return nil, nil, false
+	}
+	selector := LanguageSelector(t.in.Archives.Containers)
+	lang := ""
+	if l, ok := locale.BySelector(selector); ok {
+		lang = l.Code
+	}
+	hero := t.talkAudience()
+	parts := make([]mod.TalkPart, len(pages))
+	var voices []string
+	for i, n := range pages {
+		parts[i] = mod.TalkPart{Speaks: n.Speaks, NPC: n.Speaker, Body: n.TextFor(lang, hero.HeroFemale, hero.HeroMage)}
+		if !n.Speaks && giver != 0 {
+			parts[i].Speaks, parts[i].NPC = true, giver
+		}
+		if n.Voice != "" && voices == nil {
+			voices = make([]string, len(pages))
+		}
+		if n.Voice != "" {
+			voices[i] = n.Voice
+		}
+	}
+	if reward > 0 {
+		parts[len(parts)-1].Body += "\n" + ui.PaymentLine(t.in.Words, reward)
+	}
+	return EncodeInstallTextFile(mod.TalkParts(parts), selector), voices, true
+}

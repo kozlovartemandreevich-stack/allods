@@ -1,0 +1,643 @@
+package mod
+
+import (
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"againrom/pkg/locale"
+	"againrom/pkg/namefold"
+	"againrom/pkg/town"
+)
+
+const (
+	CharactersFile       = "data/characters.toml"
+	CompanionsFile       = "data/companions.toml"
+	FilesDir             = "files"
+	CommonFiles          = "common"
+	GlobalsFile          = "data/globals.toml"
+	ItemsFile            = "data/items.toml"
+	ManifestName         = "mod.toml"
+	MapsFolder           = "maps"
+	MissionsFile         = "data/missions.toml"
+	ScreensFile          = "data/screens.toml"
+	SettingsName         = "settings.toml"
+	SpeakersFile         = "data/speakers.toml"
+	SpellsFile           = "data/spells.toml"
+	TerrainFile          = "data/terrain.toml"
+	TownsFile            = "data/towns.toml"
+	WeaponBodiesFile     = "data/wpnbodies.toml"
+	WeaponBodiesLongFile = "data/weapon-bodies.toml"
+	BodiesFile           = "data/bodies.toml"
+	EntryName            = "main.star"
+	ReadmeName           = "README.md"
+	stringsPattern       = "text/{lang}/strings.toml"
+	mapTextSuffix        = ".text"
+	mapVariablesSuffix   = ".variables"
+	mapDialogueSuffix    = ".dialogs"
+	pagePattern          = "**/*.txt"
+)
+
+var WeaponBodiesFiles = []string{WeaponBodiesFile, WeaponBodiesLongFile}
+
+func StringsFile(lang string) string { return strings.ReplaceAll(stringsPattern, "{lang}", lang) }
+
+// MapLabelFile names the editor's variable labels beside a map.
+func MapLabelFile(mapPath string) string {
+	return strings.TrimSuffix(mapPath, filepath.Ext(mapPath)) + mapVariablesSuffix
+}
+
+func treeLanguages(separator string) string {
+	var codes []string
+	for _, l := range locale.All() {
+		codes = append(codes, l.Code)
+	}
+	return strings.Join(codes, separator)
+}
+
+// DataClass is whether a kind of mod data is a catalog of game data the base
+// fills, or configuration the mod brings with no base catalog.
+type DataClass uint8
+
+const (
+	// CatalogData is game data the base holds as layer 0; each mod's
+	// records are a layer over it by record key.
+	CatalogData DataClass = iota + 1
+	// ConfigurationData has no base catalog: the mod's records are its
+	// own, and DataKind.Base says why.
+	ConfigurationData
+)
+
+func (c DataClass) String() string {
+	if c == CatalogData {
+		return "catalog"
+	}
+	return "configuration"
+}
+
+// Layering is how the records of the mods of a set combine.
+type Layering uint8
+
+const (
+	// LayerMerged records are patches merged by Merge over layer 0: two
+	// mods set one field only when load-after orders them, the later wins
+	// and the check names the override.
+	LayerMerged Layering = iota + 1
+	// LayerKept records keep the combination rules the kind had before it
+	// was declared here; Owner names the story that migrates the kind.
+	LayerKept
+	// LayerOwn records are each mod's own; no two mods name one record.
+	LayerOwn
+)
+
+func (l Layering) String() string {
+	switch l {
+	case LayerMerged:
+		return "merged"
+	case LayerKept:
+		return "kept"
+	}
+	return "own"
+}
+
+// DataKind declares one kind of mod data.
+type DataKind struct {
+	// Name names the kind in docs/MODS.md and in the base dump.
+	Name string
+	// Files are the names the kind's file is read under, relative to the
+	// mod; the first is the name to use. A mod holds at most one of them.
+	Files []string
+	// Key is the field or fields that name one record.
+	Key   string
+	Class DataClass
+	Layer Layering
+	// Base names layer 0 of a catalog kind, or says why a configuration
+	// kind has no base catalog.
+	Base string
+	// Shared is the rule for two mods that name one record.
+	Shared string
+	// Owner is the story that migrates a kept kind onto Merge.
+	Owner string
+	// Dump reports that the base dump writes the kind's layer 0.
+	Dump       bool
+	Paths      []string
+	Format     string
+	Language   string
+	Found      string
+	State      bool
+	NoDigest   bool
+	install    FileKind
+	references []Reference
+	// read parses one file of the kind from one mod, refusing a value at
+	// its file and line, and adds the records to d.
+	read func(r DataReader, d *Data, rel string, src []byte) error
+	// named reads the files of a mod whose names declare records of the
+	// kind, after its table file, and reports whether it holds one.
+	named func(r DataReader, d *Data, t Tree) (bool, error)
+	// write is the kind's file source at rel with its records made those
+	// of d, keeping the bytes of every record d leaves unchanged; nil when
+	// the editor writes no file of the kind.
+	write func(rel string, source []byte, d Data) ([]byte, error)
+	// readHeld reads one file of a kind the editor writes and the game
+	// reads no other way into d's records; nil when read does.
+	readHeld func(rel string, src []byte, d *Data) error
+	// text marks a kind whose records cite text keys of the strings files.
+	text bool
+	// summary is the check's line on the kind's records; "" when none.
+	summary func(d Data) string
+	// Draft is how the map editor drafts the kind's files; zero when no
+	// page drafts them.
+	Draft Drafting
+	// draft puts the editor's drafts of the kind in view over the run's
+	// records; text is the lookup over the drafted strings, built on ask.
+	draft func(r DataReader, d *Data, view DraftView, text func() (textLookup, error)) error
+	// lookup is the text lookup over the drafts of a kind others cite.
+	lookup func(lang string, file func(rel string) ([]byte, bool)) (textLookup, error)
+}
+
+// mergedShared is the rule a merged kind's records follow.
+const mergedShared = "yes, when `load-after` orders the mods: the later wins and the check names the override; without an order the launch is refused"
+
+// The tree rows of a mission's files, named by the place rule (MissionPlace).
+const (
+	missionMapsKind  = "mission maps"
+	missionPagesKind = "mission pages"
+	mapLabelsKind    = "map variable labels"
+	dialoguesKind    = "mission dialogues"
+)
+
+var missionMapPaths, missionPagePaths, mapLabelPaths, missionDialoguePaths = missionTreeRows()
+
+var dataKinds = []DataKind{
+	{
+		Format: "TOML subset; PNG", Language: "shared", Found: "held file; row sprite", State: true,
+		Paths: []string{"assets/items/**/*.png"}, references: []Reference{ItemSprite},
+		Name: "items", Files: []string{ItemsFile}, Key: "the row: `key` (an added item or weapon row), `item` (a shipped row); a mask bit is one field of its row",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "the armour, shield and weapon rows of the definition table with their material masks; added rows take free code rows",
+		Shared: mergedShared + "; one field is one number of a row, one mask bit (row, tier, material) or `off`; two mods adding one key need `load-after` too",
+		read:   readItems, write: writeItems, text: true,
+		Draft: Drafting{Context: DraftAlways, Held: true}, draft: draftItems,
+		summary: func(d Data) string {
+			if d.Items.Empty() {
+				return ""
+			}
+			s := fmt.Sprintf("items added=%d changed=%d materials=%d weapons=%d",
+				len(d.Items.Rows), len(d.Items.Changes), len(d.Items.Materials), len(d.Items.Weapons))
+			if n := len(d.Items.Treasures); n > 0 {
+				s += fmt.Sprintf(" treasures=%d", n)
+			}
+			return s
+		},
+	},
+	{
+		Format: "TOML subset", Language: "shared", Found: "held file", State: true,
+
+		Name: "characters", Files: []string{CharactersFile}, Key: "`key` (a character of the catalog); `target` (an edit of a definition row or a family of tier rows)",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "the install's npc.reg records, read once, keyed `npc<n>`; `target` edits existing definition rows",
+		Shared: "catalog keys: " + mergedShared + "; `off` switches a mod's character off; target edits: all operations apply in load order, including overlapping families and rows, without requiring load-after",
+		read:   readCharacters, write: writeCharacters, text: true,
+		Draft: Drafting{Context: DraftAlways, Held: true}, draft: draftCharacters,
+		summary: func(d Data) string {
+			if d.Characters.Empty() {
+				return ""
+			}
+			edited, added := 0, 0
+			for _, r := range d.Characters.Rows {
+				if r.Target != "" {
+					edited++
+				} else {
+					added++
+				}
+			}
+			if added == 0 {
+				return fmt.Sprintf("characters edited=%d", edited)
+			}
+			return fmt.Sprintf("characters edited=%d added=%d", edited, added)
+		},
+	},
+	{
+		Format: "TOML subset", Language: "shared", Found: "held file", State: true,
+
+		Name: "screens", Files: []string{ScreensFile}, Key: "`key`, within the mod",
+		Class: ConfigurationData, Layer: LayerOwn,
+		Base:   "a mod's information screens and menu actions are additions to the menus; the base has no screen of this kind to change",
+		Shared: "no: a screen is its mod's own; one action is added by one mod",
+		read:   readScreens, write: writeScreens, text: true,
+		Draft: Drafting{Held: true},
+		summary: func(d Data) string {
+			if d.Screens.Empty() {
+				return ""
+			}
+			main, game := d.Screens.Count()
+			return fmt.Sprintf("screens=%d main-menu=%d game-menu=%d", len(d.Screens.Screens), main, game)
+		},
+	},
+	{
+		Format: "TOML subset", Language: "shared", Found: "held file", State: true,
+
+		Name: "companions", Files: []string{CompanionsFile}, Key: "`chapter` and `companion`",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "empty: the base grants every town companion on arrival, with no join condition",
+		Shared: mergedShared + "; `off` switches a condition off",
+		read:   readCompanions, write: writeCompanions,
+		Draft: Drafting{Held: true},
+		summary: func(d Data) string {
+			if d.Companions.Empty() {
+				return ""
+			}
+			return fmt.Sprintf("companion joins=%d", len(d.Companions.Joins))
+		},
+	},
+	{
+		Format: "TOML subset; PNG icons, projectile sheets", Language: "shared", Found: "held file; row icon, cast and burst", State: true,
+		Paths:      []string{"assets/spells/*.png", "assets/spells/*.16a", "assets/spells/*.256"},
+		references: []Reference{SpellIcon, SpellEffect},
+		Name:       "spells", Files: []string{SpellsFile}, Key: "`target`, a spell name (Spell names), and the field; `[global]` keys",
+		Class: CatalogData, Layer: LayerKept, Owner: "the spell switch, position, book size and shop story",
+		Base:   "the spell rows of the definition table, each keyed by its catalog name; the rows of the mods merge one per spell",
+		Shared: "no: one field of one spell, and one global key, is set by one mod",
+		read:   readSpells, write: writeSpells,
+		Draft: Drafting{Context: DraftAlways, Held: true}, draft: draftSpells,
+		summary: func(d Data) string {
+			if d.Spells.Empty() {
+				return ""
+			}
+			return fmt.Sprintf("spells edited=%d global=%d", len(d.Spells.Rows), len(d.Spells.Global.Globals()))
+		},
+	},
+	{
+		Format: "TOML subset; PNG sheets", Language: "shared", Found: "held file; row heroes and heroes_l", State: true,
+		Paths: []string{"assets/bodies/**/*.png"}, references: []Reference{BodySheetPicture},
+		Name: "body sheets", Files: []string{BodiesFile}, Key: "`name`",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "empty: a shipped body is a registry class and its sheets, not a body sheet; a sheet may not take a shipped name",
+		Shared: mergedShared + "; a later sheet replaces the whole sheet; `off` switches a sheet off",
+		read:   readBodies, write: writeBodies,
+		Draft: Drafting{Held: true},
+	},
+	{
+		Format: "TOML subset", Language: "shared", Found: "held file", State: true,
+
+		Name: "weapon bodies", Files: WeaponBodiesFiles, Key: "the weapon row, by `weapon`, `row` or both",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "the shipped body list: the body of each weapon row",
+		Shared: mergedShared + "; a weapon row is never switched off",
+		read:   readWeaponBodies, write: writeWeaponBodies,
+		Draft: Drafting{Held: true},
+		summary: func(d Data) string {
+			if d.Bodies.Empty() {
+				return ""
+			}
+			return fmt.Sprintf("weapon bodies=%d body sheets=%d", len(d.Bodies.Weapons), len(d.Bodies.Bodies))
+		},
+	},
+	// The terrain rows apply before the missions: a mission's map check reads
+	// the land kinds of the mod groups its map uses.
+	{
+		Format: "TOML subset; 8-bit BMP strips", Language: "shared", Found: "held file; strip group via install path", State: true,
+
+		Name: "terrain", Files: []string{TerrainFile}, Key: "`group`",
+		Class: ConfigurationData, Layer: LayerOwn,
+		Base:   "a mod's terrain groups are additions, groups 13 to 31 with their strips; the install's groups 0 to 12 take no row",
+		Shared: "no: a group is one mod's",
+		read:   readTerrain,
+		write:  writeTerrain,
+		Draft:  Drafting{Context: DraftAlways, Held: true}, draft: draftTerrain,
+		summary: func(d Data) string {
+			if d.Terrain.Empty() {
+				return ""
+			}
+			return fmt.Sprintf("terrain groups=%d", len(d.Terrain.Groups))
+		},
+	},
+	// The globals apply before the missions: the missions' map check reads
+	// the ids each mod declares.
+	{
+		Format: "TOML subset", Language: "shared; a note per language", Found: "held file", State: true,
+		Name: "globals", Files: []string{GlobalsFile}, Key: "`id`, from 1 to 1024, within the mod",
+		Class: ConfigurationData, Layer: LayerOwn,
+		Base:   "a global is a variable of its mod that the mod's maps read, set and add; the base has none",
+		Shared: "no: a global is its mod's own, and a map sees the globals of the mod that plays it",
+		read:   readGlobals, write: writeGlobals,
+		Draft: Drafting{Context: DraftAlways, Held: true}, draft: draftGlobals,
+		summary: func(d Data) string {
+			if d.Globals.Empty() {
+				return ""
+			}
+			return fmt.Sprintf("globals=%d", len(d.Globals.Globals))
+		},
+	},
+	{
+		Format: "TOML subset", Language: "shared; {lang} in map", Found: "held file; row map and texts", State: true,
+		references: []Reference{MissionMap, MissionTexts},
+		Name:       "missions", Files: []string{MissionsFile}, Key: "`number`; `key` within the mod",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "empty: the campaign decoder's missions; rows add guest or campaign missions, replace maps, set AutoGetMission, Payment and parties",
+		Shared: mergedShared + "; a later mission replaces the whole mission; `off` switches a mission off; one guest mission plays after one win",
+		read:   readMissions, named: readMissionMaps, text: true, write: writeMissionRows,
+	},
+	{
+		Format: "TOML subset; JSON; BMP; UTF-8 TXT", Language: "shared; talk texts per language", Found: "held file; description; mod: art; talk install path", State: true,
+		Paths: []string{"assets/towns/**/*.json", "assets/towns/**/*.bmp"}, references: []Reference{TownDescription},
+		Name: "towns", Files: []string{TownsFile}, Key: "`id`; a tavern row by `town`, `chapter` and `npc`; a shop or school row by `town`, `chapter` and `mission`; an inn row by `topic` and `npc`",
+		Class: CatalogData, Layer: LayerMerged, Dump: true,
+		Base:   "the install's town catalog; its tavern rows are the scenario's, its inn rows the catalog's",
+		Shared: mergedShared + "; `off` switches a town, a tavern row or an inn row off",
+		read:   readTowns, write: writeTownRows,
+		summary: func(d Data) string {
+			if d.Towns.Empty() {
+				return ""
+			}
+			tavern, inn := d.Towns.OfferRows(town.TavernTable), d.Towns.OfferRows(town.InnTable)
+			if inn > 0 {
+				return fmt.Sprintf("town records=%d tavern rows=%d inn rows=%d", len(d.Towns.Records), tavern, inn)
+			}
+			if tavern > 0 {
+				return fmt.Sprintf("town records=%d tavern rows=%d", len(d.Towns.Records), tavern)
+			}
+			return fmt.Sprintf("town records=%d", len(d.Towns.Records))
+		},
+	},
+	// The speaker records apply after the characters: layer 0 of the
+	// character catalog is the install's records alone.
+	{
+		Format: "TOML subset; PNG faces", Language: "shared", Found: "held file; row picture", State: true,
+		Paths: []string{"assets/speakers/*.png"}, references: []Reference{SpeakerPicture},
+		Name: "speakers", Files: []string{SpeakersFile}, Key: "`id`, a record number from 20000 to 99999",
+		Class: CatalogData, Layer: LayerMerged,
+		Base:   "empty: the install's records stand below the band of numbers a mod's record takes",
+		Shared: mergedShared + "; `off` switches a record off",
+		read:   readSpeakers, write: writeSpeakers,
+		Draft: Drafting{Context: DraftAlways, Held: true}, draft: draftSpeakers,
+		summary: func(d Data) string {
+			if d.Speakers.Empty() {
+				return ""
+			}
+			return fmt.Sprintf("speakers=%d", len(d.Speakers.Speakers))
+		},
+	},
+	{
+		Format: "TOML subset", Language: "shared; labels per language", Found: "held file", State: false,
+
+		Name: "settings", Files: []string{SettingsName}, Key: "the table name",
+		Class: ConfigurationData, Layer: LayerOwn,
+		Base:   "a setting is a knob of its mod, chosen per launch and kept in the save's mod mark; the base has none",
+		Shared: "no: a setting is its mod's own",
+		read:   readSettings, write: writeSettings,
+		Draft: Drafting{Held: true},
+	},
+	{Name: "manifest", Files: []string{ManifestName}, Format: "TOML subset", Language: "shared", Found: "required fixed path"},
+	{Name: "entry script", Files: []string{EntryName}, Format: "Starlark", Language: "shared", Found: "optional fixed path; existing manifest entry"},
+	{Name: "script modules", Paths: []string{"**/*.star"}, Format: "Starlark", Language: "shared", Found: "script load"},
+	{Name: "strings", Paths: []string{stringsPattern}, Format: "TOML subset", Language: treeLanguages(" or "), Found: "fixed path per language", write: writeStrings, readHeld: readHeldStrings, Draft: Drafting{Context: DraftCited, Held: true}, lookup: DraftText},
+	{Name: missionMapsKind, Paths: missionMapPaths, Format: "ALM or ALMX", Language: "shared or " + treeLanguages("/"), Found: "mission row"},
+	{Name: missionPagesKind, Paths: append(slices.Clone(missionPagePaths), "<N>.text/*.txt", "<N>.text/{lang}/*.txt"), Format: "UTF-8 TXT", Language: "shared or " + treeLanguages("/"), Found: "beside map; row texts as lower layer"},
+	{Name: dialoguesKind, Paths: append(slices.Clone(missionDialoguePaths), ModDialogs+"/*.toml"), Format: "TOML subset", Language: "texts per language key", Found: "beside an .almx map; a message action's label names the file; in " + ModDialogs + "/, a tavern row's talk"},
+	{Name: mapLabelsKind, Paths: mapLabelPaths, Format: "JSON", Language: "shared", Found: "beside map; editor only"},
+	{Name: "install pictures", Paths: []string{"files/{layer}/**/*.bmp"}, Format: "BMP", Language: CommonFiles + " or " + treeLanguages("/"), Found: "install path", install: FilePicture, Draft: installDrafts},
+	{Name: "install sounds", Paths: []string{"files/{layer}/**/*.wav"}, Format: "PCM or Microsoft ADPCM WAV", Language: CommonFiles + " or " + treeLanguages("/"), Found: "install path", install: FileSound, Draft: installDrafts},
+	{Name: "install texts", Paths: []string{"files/{layer}/**/*.txt"}, Format: "UTF-8 TXT", Language: CommonFiles + " or " + treeLanguages("/"), Found: "install path", install: FileText, Draft: installDrafts},
+	{Name: "install map registry", Paths: []string{"files/{layer}/**/map.reg"}, Format: "REG registry", Language: CommonFiles + " or " + treeLanguages("/"), Found: "install path", install: FileRegistry, Draft: installDrafts},
+	{Name: "map by number", Paths: []string{"<N>.alm", "<N>.almx", "maps/<N>.alm", "maps/<N>.almx"}, Format: "ALM or ALMX", Language: "shared", Found: "campaign mission number"},
+	{Name: "read-me", Files: []string{ReadmeName}, Format: "Markdown", Language: "shared", Found: "fixed path; for people", NoDigest: true},
+}
+
+// DataKinds lists the declared kinds of mod data, in the order the game
+// applies them.
+func DataKinds() []DataKind {
+	var out []DataKind
+	for _, k := range dataKinds {
+		if k.Validates() {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+func TreeKinds() []DataKind { return slices.Clone(dataKinds) }
+
+// ScriptDataKind is the kind whose file game.data.add reads under rel.
+func ScriptDataKind(rel string) (DataKind, bool) {
+	for _, k := range dataKinds {
+		if k.Validates() {
+			for _, file := range k.Files {
+				if namefold.ModTree(file) == namefold.ModTree(rel) {
+					return k, true
+				}
+			}
+		}
+	}
+	return DataKind{}, false
+}
+
+// ScriptDataFiles lists every name game.data.add reads, sorted and joined.
+func ScriptDataFiles() string {
+	var names []string
+	for _, k := range dataKinds {
+		if k.Validates() {
+			names = append(names, k.Files...)
+		}
+	}
+	slices.Sort(names)
+	return strings.Join(names, ", ")
+}
+
+// Read parses one file of the kind from the mod r reads, refusing a value at
+// its file and line, and adds its records to d.
+func (k DataKind) Read(r DataReader, d *Data, rel string, src []byte) error {
+	return k.read(r, d, rel, src)
+}
+
+// ReadNamed reads the files of the mod t whose names declare records of the
+// kind, after its table file, and reports whether the mod holds one.
+// A kind no file name declares reads nothing.
+func (k DataKind) ReadNamed(r DataReader, d *Data, t Tree) (bool, error) {
+	if k.named == nil {
+		return false, nil
+	}
+	return k.named(r, d, t)
+}
+
+// ReadHeld reads the file src at rel the editor writes into d's records:
+// the kind's reader, else its held-file reader.
+func (k DataKind) ReadHeld(r DataReader, d *Data, rel string, src []byte) error {
+	switch {
+	case k.read != nil:
+		return k.read(r, d, rel, src)
+	case k.readHeld != nil:
+		return k.readHeld(rel, src, d)
+	}
+	return fmt.Errorf("the editor reads no %s file", k.Name)
+}
+
+// Write is the kind's file source with its records made those of d: a kept
+// record keeps its lines and comments but for its changed values, a record d
+// lacks leaves and a new one is appended. A kind the editor does not write
+// is refused.
+func (k DataKind) Write(rel string, source []byte, d Data) ([]byte, error) {
+	if k.write == nil {
+		return nil, fmt.Errorf("the editor writes no %s file", k.Name)
+	}
+	return k.write(rel, source, d)
+}
+
+// Cites is the text keys the kind's file src at rel cites, sorted, as its
+// reader asks them; a key r's Text lacks is cited all the same. A kind
+// whose records cite no text answers none.
+func (k DataKind) Cites(r DataReader, rel string, src []byte) ([]string, error) {
+	if !k.text {
+		return nil, nil
+	}
+	look, seen := r.Text, map[string]bool{}
+	r.Text = func(key string) (string, bool) {
+		seen[key] = true
+		if look != nil {
+			if v, ok := look(key); ok {
+				return v, true
+			}
+		}
+		return key, true
+	}
+	err := k.read(r, &Data{}, rel, src)
+	return slices.Sorted(maps.Keys(seen)), err
+}
+
+// WrittenKind is the kind whose file the editor writes under rel.
+func WrittenKind(rel string) (DataKind, bool) {
+	for _, k := range dataKinds {
+		if k.write != nil && k.takes(rel) {
+			return k, true
+		}
+	}
+	return DataKind{}, false
+}
+
+// Validates reports that the kind declares how its files are read.
+func (k DataKind) Validates() bool { return k.read != nil }
+
+// Summary is the check's line on the kind's records in d; "" when d holds
+// none or the kind reports none.
+func (k DataKind) Summary(d Data) string {
+	if k.summary == nil {
+		return ""
+	}
+	return k.summary(d)
+}
+
+// checkKindNames refuses a mod that holds one kind's file under two of its
+// names, naming both.
+func checkKindNames(t Tree) error {
+	entries, err := t.ReadDir(".")
+	if err != nil {
+		return err
+	}
+	for _, d := range entries {
+		if namefold.ModTree(d.Name()) == packedNamesFile {
+			return fmt.Errorf("%s is reserved for the packed mod name table", d.Name())
+		}
+	}
+	for _, k := range dataKinds {
+		var held []string
+		for _, n := range k.Files {
+			if st, err := t.Stat(n); err == nil && !st.IsDir() {
+				held = append(held, n)
+			}
+		}
+		if len(held) > 1 {
+			return fmt.Errorf("the mod holds both %s and %s; keep one of them", held[0], held[1])
+		}
+	}
+	return nil
+}
+
+// DataReader is what a kind's reader knows of the mod whose file it reads.
+type DataReader struct {
+	// Mod is the mod's id and Dir its folder or RES file.
+	Mod string
+	Dir string
+	// Lang is the language the mod's text is read in.
+	Lang string
+	// Settings are the mod's resolved settings.
+	Settings []SettingValue
+	// Text, when set, is the text lookup the reader asks in place of the
+	// mod's strings files.
+	Text func(key string) (string, bool)
+	// Draft, when set, answers the bytes of a file the editor holds as a draft.
+	Draft func(rel string) ([]byte, bool)
+}
+
+// text is the lookup the readers ask: r's Text, else the mod's strings.
+func (r DataReader) text() (func(key string) (string, bool), error) {
+	if r.Text != nil {
+		return r.Text, nil
+	}
+	return TextLookup(r.Dir, r.Lang)
+}
+
+// Data is what the mods of a set declare, each kind in load order. A merged
+// kind holds the mods' layer records; the game merges them over layer 0.
+type Data struct {
+	Items      ItemData
+	Characters CharacterData
+	Screens    ScreenData
+	Companions CompanionData
+	Spells     SpellData
+	// Bodies are the body sheets and weapon bodies.
+	Bodies   BodyData
+	Missions MissionData
+	Towns    TownData
+	// Before is the records the writers of missions and towns diff
+	// against; a kind that needs none leaves it empty.
+	Before   DataBefore
+	Terrain  TerrainData
+	Speakers SpeakerData
+	// Globals are the global variables each mod declares.
+	Globals GlobalData
+	// Settings are the knobs the mod declares.
+	Settings SettingData
+	// Strings are the text of each language by its code, as the editor
+	// writes the strings files.
+	Strings map[string]Strings
+
+	// spellGlobals and spellFields name the mod that set each spell global
+	// and each field of a spell.
+	spellGlobals map[string]string
+	spellFields  map[string]string
+	// spellSettings are the settings the spells file was read with; its
+	// writer reads the source with them, so a value a setting gives keeps
+	// its text while the edit leaves it.
+	spellSettings []SettingValue
+}
+
+// SetOrder gives each merged kind that holds records the load order the
+// mods state.
+func (d *Data) SetOrder(order Precedence) {
+	if !d.Items.Empty() {
+		d.Items.Order = order
+	}
+	if !d.Spells.Empty() {
+		d.Spells.Order = order
+	}
+	if !d.Companions.Empty() {
+		d.Companions.Order = order
+	}
+	if !d.Bodies.Empty() {
+		d.Bodies.Order = order
+	}
+	if !d.Towns.Empty() {
+		d.Towns.Order = order
+	}
+	if !d.Characters.Empty() {
+		d.Characters.Order = order
+	}
+	if !d.Missions.Empty() {
+		d.Missions.Order = order
+	}
+	if !d.Speakers.Empty() {
+		d.Speakers.Order = order
+	}
+}

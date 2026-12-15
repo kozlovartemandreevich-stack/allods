@@ -1,0 +1,656 @@
+package game
+
+import (
+	"fmt"
+
+	"againrom/pkg/data"
+	"againrom/pkg/mapload"
+	"againrom/pkg/mod"
+	"againrom/pkg/sim"
+	"againrom/pkg/town"
+	"againrom/pkg/ui"
+)
+
+type innProfile struct {
+	liveOffers, uniqueSpeakers               bool
+	tokenActors, identityActors, keyedActors bool
+	disablePoorHire, squadHire               bool
+	sectionText, joinOnOpen, applyTalk       bool
+	queueOffers                              bool
+	leaveScene, soundBeforeTalk              bool
+	hire                                     *hireProfile
+	hireTalkKey                              string
+	rows                                     innRowProfile
+}
+
+// innRowProfile is how an inn page lists its rows: a Sleep row first, the
+// hire seats listed, whether choosing a seat row selects that seat, the
+// talk row's format of the NPC and of the word for a seat without and with
+// a topic, the hire and fire rows' formats, the row a list with no other
+// row shows, and the last row.
+type innRowProfile struct {
+	sleep, hires, selects bool
+	talk                  string
+	topic                 [2]string
+	hire, fire            string
+	quiet, exit           string
+}
+
+// hostInnProfiles are the profiles the town host's inn mode names. The
+// bank's talk seats are one per NPC key, each the first option with that
+// key (R2-ENGINE-220, DIV-2635); its rows are Sleep, then HIRE or FIRE per
+// hire seat (R2-ENGINE-246) and TALK per talk seat, then the exit. The
+// chapter's rows are its talk seats only, one with nothing to say listed
+// and choosable, which is REG-SCN-064's zero arm.
+var hostInnProfiles = map[town.InnMode]*innProfile{
+	town.InnChapter: {liveOffers: true,
+		tokenActors: true, disablePoorHire: true, squadHire: true, joinOnOpen: true, queueOffers: true, hire: &tavernHires,
+		rows: innRowProfile{talk: "NPC %-3d  %s", topic: [2]string{"nothing to say", "wants to talk"},
+			quiet: "the tavern is quiet - nobody here has work in this chapter"}},
+	town.InnBank: {uniqueSpeakers: true, identityActors: true, keyedActors: true,
+		sectionText: true, applyTalk: true, leaveScene: true, soundBeforeTalk: true, hire: &bankHires, hireTalkKey: "npc%dabout",
+		rows: innRowProfile{sleep: true, hires: true, selects: true, talk: "TALK %d%s", hire: "HIRE %d", fire: "FIRE %d", exit: secondInnExit}},
+}
+
+// innProfile is the profile the town host's inn mode names.
+func (t *townScreen) innProfile() innProfile { return hostInnProfile(t.hostRules().Inn) }
+
+// hostInnProfile is the profile inn mode m names, and the chapter profile
+// where it names none.
+func hostInnProfile(m town.InnMode) innProfile {
+	if p := hostInnProfiles[m]; p != nil {
+		return *p
+	}
+	return *hostInnProfiles[town.InnChapter]
+}
+
+// innPageSeats keeps hires and talkers in campaign order.
+func (t *townScreen) innPageSeats() ([]innSeat, int) {
+	p := t.innProfile()
+	options, hires := t.campaignTown().innInput(p)
+	return innSeats(p, t.sess.Town, options, hires)
+}
+
+// innPage reports whether room r is an inn page. The key is the page and
+// not the seats because a town description may hold a tavern or inn page
+// with no seat grid, which still lists and chooses its rows.
+func innPage(r *town.RoomSpec) bool { return r.Page == "tavern" || r.Page == "inn" }
+
+// innOfferRow is one choosable offer of an inn page: caption, optional seat
+// and press application.
+type innOfferRow struct {
+	caption string
+	seat    *innSeat
+	index   int
+	apply   func(*townScreen) ui.TownAction
+}
+
+// innRow is one row of the inn page's list, its verb, optional seat and
+// press application.
+type innRow struct {
+	ui.TownRow
+	verb  innVerb
+	seat  *innSeat
+	index int
+	apply func(*townScreen) ui.TownAction
+}
+
+func innSeatOfferRows(p innProfile, seats []innSeat, hires int, hired func(npc int) bool) []innOfferRow {
+	var out []innOfferRow
+	if p.rows.hires {
+		for i := range seats[:hires] {
+			seat := &seats[i]
+			caption := fmt.Sprintf(p.rows.hire, seat.word.npc)
+			if hired(seat.word.npc) {
+				caption = fmt.Sprintf(p.rows.fire, seat.word.npc)
+			}
+			out = append(out, innOfferRow{
+				caption: caption,
+				seat:    seat,
+				index:   i,
+				apply:   func(t *townScreen) ui.TownAction { return t.innAction(p, seat, innActivate) },
+			})
+		}
+	}
+	for i := hires; i < len(seats); i++ {
+		seat := &seats[i]
+		topic := p.rows.topic[0]
+		if seat.word.topic > 0 {
+			topic = p.rows.topic[1]
+		}
+		out = append(out, innOfferRow{
+			caption: fmt.Sprintf(p.rows.talk, seat.word.npc, topic),
+			seat:    seat,
+			index:   i,
+			apply:   func(t *townScreen) ui.TownAction { return t.innAction(p, seat, innActivate) },
+		})
+	}
+	return out
+}
+
+func (t *townScreen) innMapChoiceRows() []innOfferRow {
+	v := t.visit
+	if v == nil || v.building.Class != sim.VisitInn {
+		return nil
+	}
+	choices := v.building.InnOptions(v.live.world)
+	out := make([]innOfferRow, len(choices))
+	for i, o := range choices {
+		index := uint32(i)
+		out[i] = innOfferRow{
+			caption: t.innChoiceText(v.questText, o),
+			index:   i,
+			apply: func(t *townScreen) ui.TownAction {
+				if v.building.ChooseInn(v.live.world, index) {
+					v.live.refreshPack()
+					v.live.push()
+					v.live.mission.buildings.dealt(v.live)
+					t.Back()
+				}
+				return ui.TownAction{}
+			},
+		}
+	}
+	return out
+}
+
+// innRows is the inn page's one row list as the edition's profile lists
+// it: Sleep, a row per offer, the quiet row when no other row is listed,
+// and with exit the last row.
+func (t *townScreen) innRows(exit bool) []innRow {
+	p := t.innProfile()
+	seats, hires := t.innPageSeats()
+	hired := func(int) bool { return false }
+	if c := t.state(); c != nil {
+		hired = c.hired
+	}
+	offers := append(innSeatOfferRows(p, seats, hires, hired), t.innMapChoiceRows()...)
+	return innPageRows(p, t.in.Words.TavernSleep, offers, exit)
+}
+
+func (t *townScreen) innChoiceText(resource lineText, o sim.InnOption) string {
+	label, found := resource.sectionText(o.Key)
+	if !found {
+		label = o.Key
+	}
+	switch {
+	case o.Item != 0:
+		return fmt.Sprintf("%s (%s)", label, itemName(data.ItemCode(o.Item), t.in.Table))
+	case o.Amount != 0:
+		return fmt.Sprintf("%s (%d)", label, o.Amount)
+	default:
+		return fmt.Sprintf("%s (%d,%d)", label, o.Col, o.Row)
+	}
+}
+
+// innPageRows lists offers under profile p with Sleep word sleep.
+func innPageRows(p innProfile, sleep string, offers []innOfferRow, exit bool) []innRow {
+	var rows []innRow
+	if p.rows.sleep {
+		rows = append(rows, innRow{
+			TownRow: ui.TownRow{Text: sleep, Choosable: true},
+			verb:    innSleep,
+			apply:   func(t *townScreen) ui.TownAction { return t.innAction(p, nil, innSleep) },
+		})
+	}
+	for _, o := range offers {
+		rows = append(rows, innRow{
+			TownRow: ui.TownRow{Text: o.caption, Choosable: true},
+			verb:    innActivate,
+			seat:    o.seat,
+			index:   o.index,
+			apply:   o.apply,
+		})
+	}
+	if len(rows) == 0 && p.rows.quiet != "" {
+		rows = append(rows, innRow{TownRow: ui.TownRow{Text: p.rows.quiet}})
+	}
+	if exit && p.rows.exit != "" {
+		rows = append(rows, innRow{
+			TownRow: ui.TownRow{Text: p.rows.exit, Choosable: true},
+			verb:    innExit,
+			apply:   func(t *townScreen) ui.TownAction { return t.innAction(p, nil, innExit) },
+		})
+	}
+	return rows
+}
+
+// innRowTexts are the rows' list texts.
+func innRowTexts(rows []innRow) []ui.TownRow {
+	out := make([]ui.TownRow, len(rows))
+	for i, r := range rows {
+		out[i] = r.TownRow
+	}
+	return out
+}
+
+// innAct runs row i's application (Hire, Fire, TALK: R2-ENGINE-496;
+// the room events: DIV-4372); a row out of range or not choosable runs
+// nothing.
+func (t *townScreen) innAct(rows []innRow, i int) ui.TownAction {
+	if i < 0 || i >= len(rows) || !rows[i].Choosable {
+		return ui.TownAction{}
+	}
+	return rows[i].apply(t)
+}
+
+type innSeat struct {
+	word  innOffer
+	index int
+}
+
+func (s innSeat) offer() TownOffer {
+	return TownOffer{Index: s.index, Mission: s.word.topic, NPC: s.word.npc}
+}
+
+func (s innSeat) hire() bool { return !s.word.speaker() }
+
+func innTalkRows(rows []TownOffer) []innSeat {
+	var out []innSeat
+	for _, o := range rows {
+		out = append(out, innSeat{word: innOffer{npc: o.NPC, topic: o.Mission}, index: o.Index})
+	}
+	return out
+}
+
+// innRoster projects talk options once, in the order of the live offer arrays:
+// a pair leaves them when the tavern is left with its mission queued, so the
+// next visit lists only the pairs they still hold. Key uniqueness is an
+// independent policy; neither changes the saved offer arrays.
+func innRoster(p innProfile, home *Town, options []innOffer) []innSeat {
+	var live []innSeat
+	if p.liveOffers {
+		live = innTalkRows(home.Offers(TownTavern))
+	} else {
+		for _, o := range options {
+			if o.speaker() {
+				live = append(live, innSeat{word: o})
+			}
+		}
+	}
+	if !p.uniqueSpeakers {
+		return live
+	}
+	var out []innSeat
+	seen := map[int]bool{}
+	for _, s := range live {
+		if !seen[s.word.npc] {
+			seen[s.word.npc] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// innSeats lists hires and talkers.
+func innSeats(p innProfile, home *Town, options, hires []innOffer) ([]innSeat, int) {
+	var out []innSeat
+	for _, o := range hires {
+		out = append(out, innSeat{word: o})
+	}
+	n := len(out)
+	for _, s := range innRoster(p, home, options) {
+		out = append(out, s)
+	}
+	return out, n
+}
+
+type innActorInput struct {
+	party  []mapload.PartyMember
+	stock  []tavernStockActor
+	record data.NPCFace
+	known  bool
+	// figure is a mod speaker record's tavern figure (data.NPCEntry.Figure).
+	figure   string
+	campaign *secondCampaign
+	install  *InstallResources
+}
+
+type innPerson struct {
+	member mapload.PartyMember
+	known  bool
+	object tavernTalkObject
+}
+
+// innActor resolves membership, hire templates, token matches and fallback
+// records in that order, using only the strategies enabled by the profile.
+func innActor(p innProfile, npc int, in innActorInput) innPerson {
+	if p.identityActors {
+		for _, m := range in.party {
+			if m.Membership().Matches(mapload.CompanionMember, npc) || m.Membership().Matches(mapload.CampaignMember, npc) {
+				return innPerson{member: m, known: true}
+			}
+		}
+	}
+	if p.keyedActors && p.hire != nil {
+		if _, hire := p.hire.row(npc); hire {
+			s := in.campaign.hireState()
+			s.table = in.install.Table
+			members, ok := hireMembers(p.hire, s, npc, 1)
+			if !ok {
+				return innPerson{}
+			}
+			return innPerson{member: members[0], known: true}
+		}
+	}
+	if p.tokenActors {
+		rec, known, party, stock := in.record, in.known, in.party, in.stock
+		if known && rec.Kind == data.NPCModPicture {
+			// A mod's speaker record answers no live actor: its cell draws
+			// the sheet its figure names, none without one, and its face
+			// stands below the panel.
+			fig, _ := mod.ParseTavernFigure(in.figure)
+			return innPerson{object: tavernTalkObject{live: -1, hero: fig.Hero, mage: fig.Mage, human: !fig.Hero, sheet: fig.Sheet}}
+		}
+		if known && rec.Tokens.Has(data.NPCTokenPlatoon) && mapload.TableEdition(nil).TavernType(npc) {
+			return innPerson{object: platoonTalkObject(npc, party)}
+		}
+		cast := tavernTalkCast(party, stock)
+		if known && !rec.Tokens.Has(data.NPCTokenPlatoon) {
+			if a, ok := cast.resolveNPC(int32(npc), rec); ok {
+				o := tavernTalkObject{live: int(a.id), hero: a.hero, mage: a.fig.Dir.Mage(), human: !a.hero}
+				if i := int(a.id); i < len(party) {
+					o.sheet = int(party[i].TavernType())
+				} else {
+					o.stock = stock[i-len(party)].typ
+					o.sheet = o.stock
+				}
+				return innPerson{object: o}
+			}
+		}
+		o := tavernTalkObject{live: -1, sheet: npc}
+		if known {
+			t := rec.Tokens
+			o.hero, o.human, o.mage = t.Has(data.NPCTokenHero), t.Has(data.NPCTokenHuman), t.Has(data.NPCTokenMage)
+			if (t.Has(data.NPCTokenMyClass) || t.Has(data.NPCTokenNotMyClass)) && cast.hasPlayer {
+				o.mage = cast.playerDir.Mage() == t.Has(data.NPCTokenMyClass)
+			}
+		}
+		return innPerson{object: o}
+	}
+	if p.keyedActors {
+		if _, ok := tableEdition(in.install.Table).PartyIdentity(npc); ok {
+			m, ok := in.install.townInstall().character(mapload.CharacterSpec{NPC: int32(npc)}, in.install.localizedNPCName(npc-1, ""), in.party)
+			return innPerson{member: m, known: ok}
+		}
+		m, ok := mapload.CampaignActor(in.install.Table, mapload.CampaignActorSpec{Profile: mapload.CampaignActorProfile{ServerBase: int32(npc), PlayerCharacter: true, UnitPerson: true}}, nil)
+		return innPerson{member: m, known: ok}
+	}
+	return innPerson{}
+}
+
+type innVerb uint8
+
+const (
+	innSleep innVerb = iota
+	innHire
+	innTalk
+	innExit
+	innActivate
+)
+
+func innButtons(p innProfile, home *Town, seat *innSeat, sleep bool) [4]bool {
+	buttons := [4]bool{sleep, false, false, true}
+	if seat != nil {
+		buttons[innHire] = seat.hire() && (!p.disablePoorHire || seat.word.high || seat.word.affordable)
+		buttons[innTalk] = true
+	}
+	return buttons
+}
+
+// innAction is the seat mutation door for both hosts. Geometry and list-row
+// adapters supply a verb; they never choose a different talk or hire rule.
+func (t *townScreen) innAction(p innProfile, seat *innSeat, verb innVerb) ui.TownAction {
+	if verb == innActivate {
+		verb = innTalk
+		if seat != nil && seat.hire() {
+			verb = innHire
+		}
+	}
+	switch verb {
+	case innSleep:
+		t.sleep()
+	case innExit:
+		if p.leaveScene && t.visit == nil {
+			t.raiseShownRoomEvent(roomEventLeave)
+			t.squareView().LeaveRoom(t.roomName())
+		} else {
+			t.Back()
+		}
+	case innHire:
+		if seat == nil || !seat.hire() {
+			return ui.TownAction{}
+		}
+		if p.squadHire {
+			t.pressMercenary(seat.word.npc)
+			return ui.TownAction{}
+		}
+		c, npc := t.state(), seat.word.npc
+		fired := c.hired(npc)
+		key := c.seatHire(npc)
+		switch {
+		case fired:
+			t.raiseShownRoomEvent(roomEventDismiss)
+		case c.hired(npc):
+			t.raiseShownRoomEvent(roomEventHire)
+		case key != "":
+			t.raiseShownRoomEvent(roomEventHireShort)
+		}
+		if key != "" {
+			return t.openTownText(key)
+		}
+	case innTalk:
+		if seat == nil || !innButtons(p, t.sess.Town, seat, false)[innTalk] {
+			return ui.TownAction{}
+		}
+		if p.soundBeforeTalk && !seat.hire() {
+			t.raiseShownRoomEvent(roomEventTalk)
+		}
+		req := innTalkRequest{building: TownTavern, offer: seat.offer(), npc: seat.word.npc}
+		if seat.hire() {
+			if p.sectionText {
+				req.key = fmt.Sprintf(p.hireTalkKey, seat.word.npc)
+			} else {
+				req.candidate = seat.word.npc
+			}
+		} else {
+			if p.sectionText {
+				req.key, req.word = secondTalkKey(seat.word.npc, seat.word.topic), &seat.word
+			}
+			if !p.sectionText {
+				t.composeShopFaces()
+			}
+		}
+		action, _ := t.startInnTalk(p, req)
+		if !p.soundBeforeTalk {
+			t.raiseRoomEvent(roomTavern, roomEventTalk)
+		}
+		return action
+	}
+	return ui.TownAction{}
+}
+
+// innButtonSlot is button b's caption slot. A button with a fire caption
+// shows its fire slot on a selected hire seat that is hired, its caption
+// slot on any other selected hire seat and none without one (TOWN-391,
+// TOWN-392, R2-ENGINE-246); any other button shows its caption slot.
+func innButtonSlot(b town.ButtonSpec, hireSeat, hired bool) *int {
+	switch {
+	case b.Fire == nil:
+		return b.Caption
+	case !hireSeat:
+		return nil
+	case hired:
+		return b.Fire
+	}
+	return b.Caption
+}
+
+// roomButtonCaption is button b's caption: its engine word, else its slot's
+// main text word.
+func (in *InstallResources) roomButtonCaption(b town.ButtonSpec, hireSeat, hired bool) string {
+	if b.Word != "" {
+		return in.engineWord(b.Word)
+	}
+	if slot := innButtonSlot(b, hireSeat, hired); slot != nil {
+		return mainWord(&in.Words, *slot, b.Authored)
+	}
+	return ""
+}
+
+var innButtonVerbs = map[string]innVerb{"hire": innHire, "talk": innTalk, "exit": innExit}
+
+// innButtonVerb maps a control name to its inn verb; the Sleep control is
+// recognised by the one test sleep.go owns.
+func innButtonVerb(name string) (innVerb, bool) {
+	if sleepControlName(name) {
+		return innSleep, true
+	}
+	verb, ok := innButtonVerbs[name]
+	return verb, ok
+}
+
+func innControl(p innProfile, home *Town, seats []innSeat, selected, exitRow int, name string, button int) (ui.TownSquareControl, bool) {
+	var seat *innSeat
+	if selected >= 0 && selected < len(seats) {
+		seat = &seats[selected]
+	}
+	verb, found := innButtonVerb(name)
+	if !found || !innButtons(p, home, seat, true)[verb] {
+		return ui.TownSquareControl{}, false
+	}
+	row := selected + 1
+	if verb == innSleep {
+		row = 0
+	}
+	if verb == innExit {
+		row = exitRow
+	}
+	if verb == innTalk && seat.hire() {
+		return ui.TownSquareControl{Kind: ui.TownSquareControlButton, Door: button}, true
+	}
+	return ui.TownSquareControl{Kind: ui.TownSquareControlDoor, Door: row}, true
+}
+
+func (t *townScreen) TownSquareButton(i int) ui.TownAction {
+	d := t.townDescription()
+	r := d.Room(t.roomName())
+	if r == nil || i < 0 || i >= len(r.Buttons) {
+		return ui.TownAction{}
+	}
+	seats, _ := t.innPageSeats()
+	selected := t.composed.seat
+	if selected < 0 || selected >= len(seats) {
+		return ui.TownAction{}
+	}
+	verb, ok := innButtonVerb(r.Buttons[i].Name)
+	if !ok {
+		return ui.TownAction{}
+	}
+	return t.innAction(t.innProfile(), &seats[selected], verb)
+}
+
+type innTalkRequest struct {
+	building       TownBuilding
+	offer          TownOffer
+	npc, candidate int
+	key            string
+	word           *innOffer
+	plain, loaded  bool
+	payload        []byte
+	// voices and giver go to the talk's page state (townDialogueState).
+	voices []string
+	giver  int
+}
+
+// startInnTalk opens one cursor and applies the profile's quest timing.
+// File and section sources retain their distinct missing-text policies.
+func (t *townScreen) startInnTalk(p innProfile, req innTalkRequest) (ui.TownAction, bool) {
+	if !req.plain && p.joinOnOpen && req.building == TownTavern && req.candidate == 0 && t.sess.joinAtTalk(t.in.townInstall(), req.offer.NPC) {
+		t.composeShopFaces()
+	}
+	wasOpen := t.room == roomTalk
+	if req.candidate != 0 {
+		t.resetTownSpeech()
+		t.room, t.dialogueBuilding, t.npc, t.offer = roomTalk, TownTavern, 0, TownOffer{}
+		t.mercenaryTalk, t.talkDiagnostic = req.candidate, ""
+		t.composeShopFaces()
+	}
+	payload := req.payload
+	if !req.loaded {
+		if p.sectionText {
+			var err error
+			payload, err = readSecondTownTalk(t.in, req.key)
+			if err != nil {
+				return ui.TownAction{Msg: err.Error()}, false
+			}
+		} else if req.candidate != 0 {
+			payload = t.townPayload()
+		} else if talk, voices, ok := t.rowTalk(req.building, req.offer, req.npc); ok {
+			payload, req.voices = talk, voices
+			t.sess.Town.hearOnce(req.npc, req.offer.Mission)
+		} else {
+			payload = t.townPayloadFor(req.building, req.offer, req.npc)
+		}
+	}
+	if p.applyTalk && req.word != nil {
+		t.state().talkTo(*req.word)
+	}
+	if payload == nil && req.candidate == 0 && !req.loaded {
+		if p.applyTalk && req.word != nil {
+			t.endInnTalk(*req.word)
+		}
+		return ui.TownAction{}, false
+	}
+	if p.sectionText {
+		if t.adapter == nil {
+			t.adapter = destinationTownCampaign{t}
+			t.defaults = secondDefaultTownDescription()
+		}
+		if req.word != nil {
+			t.state().talking = req.word
+		}
+		wasOpen = false
+	} else if req.candidate == 0 {
+		t.room, t.dialogueBuilding, t.npc, t.offer = roomTalk, req.building, req.npc, req.offer
+		t.mercenaryTalk, t.talkDiagnostic = 0, ""
+	}
+	t.talkPage().openSection(req.key, payload)
+	if req.candidate == 0 {
+		t.resetTownSpeech()
+	}
+	if p.sectionText {
+		t.resolver = t.townSpeakers()
+	}
+	read := t.openTalk(t, payload, wasOpen)
+	t.dialogue.voices, t.dialogue.giver = req.voices, req.giver
+	if req.candidate != 0 {
+		t.dialogue.hasPortrait = true
+		if !read {
+			t.talkDiagnostic = fmt.Sprintf("Mercenary dialogue unavailable: npc%02d", req.candidate)
+		}
+	}
+	if !req.plain && p.queueOffers && req.candidate == 0 && req.offer.Mission > 0 && req.offer.Index >= 0 && t.sess.Town != nil {
+		if req.building == TownTavern {
+			t.innQueue = append(t.innQueue, req.offer.Mission)
+		} else if mission, ok := t.sess.Town.Take(req.building, req.offer.Index); ok {
+			t.sess.Town.registerOfferedMission(mission)
+			t.markWorldSelected(mission)
+		}
+	}
+	return ui.TownAction{}, true
+}
+
+// platoonTalkObject is the object a Platoon record of mercenary type typ
+// stands for: the first carried member of that type, else the stock unit of
+// that type, which counts as live after the party.
+func platoonTalkObject(typ int, party []mapload.PartyMember) tavernTalkObject {
+	o := tavernTalkObject{live: len(party), sheet: typ, stock: typ, human: typ > 0 && !mapload.TableEdition(nil).TavernUnit(typ)}
+	for i, p := range party {
+		if p.Membership().Matches(mapload.TavernMember, typ) {
+			o.live, o.stock = i, 0
+			break
+		}
+	}
+	return o
+}

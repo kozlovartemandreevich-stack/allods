@@ -1,0 +1,180 @@
+package game
+
+import (
+	"againrom/pkg/data"
+	"againrom/pkg/mapload"
+	"againrom/pkg/random"
+	"againrom/pkg/rules"
+	"againrom/pkg/shopstock"
+	"againrom/pkg/sim"
+)
+
+// shopEffectRepeat is the first game's effect-repeat rule: an effect of a
+// kind the item holds replaces that entry's value in place.
+const shopEffectRepeat = shopstock.RepeatReplace
+
+// shopStockCandidate is one candidate of a first-game shelf: a definition
+// row the draw makes an item of, or a books-shelf item taken as it is.
+type shopStockCandidate struct {
+	row  data.ShopCandidate
+	item ShopItem
+}
+
+func shopRowCandidates(pool []data.ShopCandidate) []shopStockCandidate {
+	out := make([]shopStockCandidate, len(pool))
+	for i, c := range pool {
+		out[i].row = c
+	}
+	return out
+}
+
+func shopItemCandidates(items []ShopItem) []shopStockCandidate {
+	out := make([]shopStockCandidate, len(items))
+	for i, it := range items {
+		out[i].item = it
+	}
+	return out
+}
+
+// shopFixedBound bounds every attempt of a roll at n.
+func shopFixedBound(n int) shopstock.Bound {
+	return shopstock.Bound{Attempts: func(int) int { return n }}
+}
+
+// stockProfile is the first game's profile of the shared stock generator for
+// this shop (SHOP-GEN-005, SHOP-POOL-006, SHOP-MAGIC-007). The location is the
+// shop's ceiling. Armour and weapons draw 100 plain units each from their
+// filtered definition-table pools within 100 attempts; Magic Items draws 20
+// enchanted units from both unfiltered pools within 201 attempts; the books
+// shelf draws 1..8 picks from the books and scrolls, then takes the
+// guaranteed books (DIV-1025) and the potions. Each shelf is stacked and
+// sorted. The mods' stocked items join the armour shelf without a draw
+// (DIV-1862). The stock multiplier (DIV-3960) and each scroll pick's
+// quantity (DIV-4870) draw on own generators. A nil draw source stocks no
+// books shelf.
+func (s *Shop) stockProfile(t *mapload.Table, r shopDrawSource) shopstock.Profile[shopStockCandidate, ShopItem] {
+	record := *s.records[s.location]
+	ceiling := record[ShelfArmour].Max
+	allArmour := shopArmourPool(t, ceiling)
+	allWeapons := shopWeaponPool(t, ceiling)
+	armour := shopPlainShelfPool(allArmour)
+	weapons := shopPlainShelfPool(allWeapons)
+	magic := append(append([]data.ShopCandidate{}, allArmour...), allWeapons...)
+	stack := shopstock.Filling(shopShelfStack(t), shopItemStack)
+	order := func(items []ShopItem) []ShopItem {
+		if len(items) < 2 {
+			return items
+		}
+		return shopstock.Insert(make([]ShopItem, 0, len(items)), stack, items...)
+	}
+	finish := func(items []ShopItem, _ shopstock.Source) []ShopItem { return order(items) }
+	shelf := func(pool []data.ShopCandidate, n, attempts, again int, mk func(shopStockCandidate, shopstock.Source) (ShopItem, bool)) shopstock.Category[shopStockCandidate, ShopItem] {
+		cands := shopRowCandidates(pool)
+		return shopstock.Category[shopStockCandidate, ShopItem]{
+			Candidates: func(shopstock.Source) []shopStockCandidate { return cands },
+			Count:      func(shopstock.Source) int { return n },
+			Bound:      shopFixedBound(attempts),
+			Again:      shopFixedBound(again),
+			Make:       mk,
+			Finish:     finish,
+		}
+	}
+	plain := func(c shopStockCandidate, _ shopstock.Source) (ShopItem, bool) {
+		return shopItemFromInstance(sim.ItemInstance{Code: uint16(c.row.Code), Kind: c.row.ItemKind, Price: c.row.Price}, 1), true
+	}
+	p := shopstock.Profile[shopStockCandidate, ShopItem]{Repeat: shopEffectRepeat}
+	enchanted := func(c shopStockCandidate, src shopstock.Source) (ShopItem, bool) {
+		return shopEnchant(c.row, ceiling, t, src, p.Repeat)
+	}
+	plainDraws, magicDraws := int(record[ShelfArmour].Draws), int(record[ShelfMagic].Draws)
+	p.Categories = []shopstock.Category[shopStockCandidate, ShopItem]{
+		ShelfArmour:  shelf(armour, plainDraws, plainDraws, plainDraws, plain),
+		ShelfWeapons: shelf(weapons, int(record[ShelfWeapons].Draws), int(record[ShelfWeapons].Draws), int(record[ShelfWeapons].Draws), plain),
+		ShelfMagic:   shelf(magic, magicDraws, 10*magicDraws+1, 100*(10*magicDraws+1), enchanted),
+	}
+	if r != nil {
+		var books []ShopItem
+		quantities := s.ownRolls()
+		p.Categories = append(p.Categories, shopstock.Category[shopStockCandidate, ShopItem]{
+			Candidates: func(src shopstock.Source) []shopStockCandidate {
+				books = shopBookPool(t, ceiling)
+				return shopItemCandidates(append(books, shopScrollPool(t, ceiling, src)...))
+			},
+			Count: func(src shopstock.Source) int {
+				n, _ := shopDrawInclusive(src, 1, 8)
+				return n
+			},
+			Make: func(c shopStockCandidate, _ shopstock.Source) (ShopItem, bool) {
+				it := c.item.Clone()
+				if k, ok := shopItemStack(it); ok {
+					it.Count = k.Draw(quantities, 0)
+				}
+				return it, true
+			},
+			Finish: func(items []ShopItem, src shopstock.Source) []ShopItem {
+				items = shopGuaranteedBooks(items, books, mapload.SpellGameOf(t))
+				return order(append(items, shopPotionStock(t, src)...))
+			},
+		})
+	}
+	p.Place = func(stock [][]ShopItem) {
+		policy := firstModStock(s.drawSeed, s.restocks, len(armour))
+		var extra []ShopItem
+		for _, m := range modStock(t, policy) {
+			extra = append(extra, m.shelfItem())
+		}
+		if len(extra) != 0 {
+			shelf := stock[policy.shelf]
+			stock[policy.shelf] = order(append(shelf[:len(shelf):len(shelf)], extra...))
+		}
+	}
+	p.Multiplier = shopstock.Multiplier[ShopItem]{
+		Factor: int(s.stockMultiplier),
+		Source: s.ownRolls,
+		Join: func(_ int, list, more []ShopItem) []ShopItem {
+			return order(append(list[:len(list):len(list)], more...))
+		},
+	}
+	return p
+}
+
+// ownRolls is a fresh generator at the shop's seed apart from the shop
+// stream: what it gives moves no number of the stream.
+func (s *Shop) ownRolls() shopstock.Source { return random.NewGo(shopExtraRollSeed(s.drawSeed)) }
+
+// shopShelfStack is the first game's stack-key rule (DIV-322, DIV-4164):
+// shopItemEqual, effect list included, over shopStackKey; an equal entry
+// takes any units; an opened entry is a clone, sorted by t (nil: unsorted).
+func shopShelfStack(t *mapload.Table) shopstock.Stack[ShopItem, shopStackKey] {
+	return shopstock.Stack[ShopItem, shopStackKey]{
+		Key: func(i ShopItem) shopStackKey {
+			return shopStackKey{cityID: i.CityID, objectID: i.ObjectID, code: i.Code, price: i.Price}
+		},
+		Same: shopItemEqual,
+		Add: func(entry, i ShopItem) ShopItem {
+			entry.Count += i.Count
+			return entry
+		},
+		Copy:  ShopItem.Clone,
+		Order: func(items []ShopItem) { shopSortShelf(items, t) },
+	}
+}
+
+// shopGuaranteedBooks is items with one book of each eligible spell the
+// random picks missed, taking no draw (owner policy, DIV-1025).
+func shopGuaranteedBooks(items, books []ShopItem, game rules.SpellGame) []ShopItem {
+	for _, book := range books {
+		spell, _ := book.Instance().BookSpell(game)
+		found := false
+		for _, item := range items {
+			if got, ok := item.Instance().BookSpell(game); ok && got == spell {
+				found = true
+				break
+			}
+		}
+		if !found {
+			items = append(items, book.Clone())
+		}
+	}
+	return items
+}

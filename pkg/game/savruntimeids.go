@@ -1,0 +1,297 @@
+package game
+
+import (
+	"cmp"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+
+	"againrom/pkg/formats/sav"
+	"againrom/pkg/mapload"
+	"againrom/pkg/sim"
+)
+
+// cityTokenRuntimeID reads the creation-order id at head +12 of a placeable
+// head; a token too short to hold it has none (SAV-TOKEN-034, SAV-ID-015).
+func cityTokenRuntimeID(token []byte) (uint32, bool) {
+	if len(token) < 16 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(token[12:16]), true
+}
+
+// cityTokenIdentity reads the identity word at head +29 of a placeable head;
+// a token too short to hold it has none (SAV-TOKEN-034).
+func cityTokenIdentity(token []byte) (uint32, bool) {
+	if len(token) < 33 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(token[29:33]), true
+}
+
+// setCityTokenRuntimeID writes the creation-order id of a full head.
+func setCityTokenRuntimeID(token []byte, id uint32) {
+	binary.LittleEndian.PutUint32(token[12:16], id)
+}
+
+// setCityTokenIdentity writes the identity word of a full head.
+func setCityTokenIdentity(token []byte, identity uint32) {
+	binary.LittleEndian.PutUint32(token[29:33], identity)
+}
+
+// cityObjectToken is the placeable head of an object that carries one.
+func cityObjectToken(o sav.CityObjectData) []byte {
+	switch {
+	case o.Unit != nil:
+		return o.Unit.Token
+	case o.Item != nil:
+		return o.Item.Token
+	case o.Effect != nil:
+		return o.Effect.Token
+	}
+	return nil
+}
+
+// markSavedRuntimeID marks one Token id in the document's set. A Human, Unit,
+// Building or Sack carries its id in the allocator's 16-bit space; an Item or
+// Effect Token holds a full identity word, which marks a bit only when it lies
+// inside that space.
+func markSavedRuntimeID(set *sim.RuntimeIDSet, class string, id uint32) {
+	switch class {
+	case "Human", "Unit", "Building", "Sack":
+		set.Mark(id)
+	default:
+		if id <= 0xFFFF {
+			set.Mark(id)
+		}
+	}
+}
+
+// projectCurrentRuntimeIDs writes the runtime-id edges of a SAVE from the
+// World: each carried projectile's actiontarget and the selection. Every
+// placeable record already holds the id its World object carries; no id is
+// renumbered (SAV-1371, DIV-2504).
+func projectCurrentRuntimeIDs(doc *sav.DocumentData, s Snapshot) error {
+	var w sim.World
+	if len(s.World) != 0 {
+		if err := w.UnmarshalBinary(s.World); err != nil {
+			return err
+		}
+	}
+	actors := map[sim.EntityID]uint32{}
+	for _, e := range w.Entities() {
+		actors[e.ID] = e.SourceBinding.RuntimeID
+	}
+	// A body a dead manager holds carries its id there, not on the Entity.
+	for _, d := range w.OriginalDeadActors() {
+		if actors[d.ID] == 0 {
+			actors[d.ID] = d.Current.RuntimeID
+		}
+	}
+	structures := map[sim.EntityID]uint32{}
+	if rows, _, present := w.SavedStructures(); present {
+		for _, row := range rows {
+			structures[sim.EntityID(row.ID)] = row.RuntimeID
+		}
+	}
+	var drivers *sim.SavedWorldEffects
+	if len(s.World) != 0 {
+		drivers = w.SavedWorldEffectDrivers()
+	}
+	seenRoots := map[string]bool{}
+	for _, record := range doc.State.ValueRecords {
+		root, _ := splitStatePath(record.Path)
+		if len(root) < 3 || seenRoots[root] || !stateRootMatches(doc.State.RootKind, record.Path, "Prj"+root[3:]) {
+			continue
+		}
+		seenRoots[root] = true
+		path := "/Prj" + root[3:] + "/actiontarget"
+		if _, present, err := doc.State.ReadLeaf(path); err != nil {
+			return err
+		} else if !present || drivers == nil {
+			continue
+		}
+		id, err := strconv.ParseUint(root[3:], 10, 16)
+		if err != nil {
+			return err
+		}
+		for _, d := range drivers.Projectiles {
+			if d.ID != uint16(id) || !d.HasTarget || d.TargetDetached {
+				continue
+			}
+			target, found := actors[d.Target]
+			if d.TargetStructure {
+				target, found = structures[d.Target]
+			}
+			if !found {
+				continue
+			}
+			i := stateLeafRecords(doc.State.RootKind, doc.State.DirectoryRecords, doc.State.ValueRecords, path)[0]
+			doc.State.ValueRecords[i].Value.Int32 = int32(target)
+		}
+	}
+	app := s.ApplicationState
+	if _, err := patchStateLeaf(doc.State.RootKind, doc.State.DirectoryRecords, doc.State.ValueRecords, "/Objects/Selection", func(leaf *sav.CityStateValueData) error {
+		if len(leaf.Bytes)%4 != 0 {
+			return fmt.Errorf("current selection has a partial runtime ID")
+		}
+		if app == nil || app.LocalOnly {
+			return nil
+		}
+		for n := 0; n < len(leaf.Bytes)/4 && n < len(app.View.Selection); n++ {
+			if id, found := actors[sim.EntityID(app.View.Selection[n])]; found {
+				binary.LittleEndian.PutUint32(leaf.Bytes[4*n:], id)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	a, err := readCurrentActions(doc)
+	if err != nil || a == nil {
+		return err
+	}
+	for id, value := range a.Values {
+		value.RuntimeID = nil
+		a.Values[id] = value
+	}
+	if a.StructureBindings != nil {
+		for i := range *a.StructureBindings {
+			(*a.StructureBindings)[i].RuntimeID = nil
+		}
+	}
+	for i := range a.ArchiveCoordinates {
+		row := &a.ArchiveCoordinates[i]
+		if row.Generated {
+			anchor := currentArchiveModeAnchor(&doc.Objects[row.Object-1])
+			row.ModeAnchor = &anchor
+		}
+	}
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	return sav.SetNativeActions(&doc.State, raw)
+}
+
+// mintCityRuntimeID is the runtime id the next Unit of a city document takes:
+// the lowest clear bit over the Tokens its objects carry.
+func mintCityRuntimeID(objects []sav.CityObjectData) (uint32, error) {
+	return mintCityRuntimeIDHolding(objects, nil)
+}
+
+// mintCityRuntimeIDHolding also treats the held ids as taken (DIV-1419).
+func mintCityRuntimeIDHolding(objects []sav.CityObjectData, held []uint32) (uint32, error) {
+	set := sim.NewRuntimeIDSet()
+	for _, id := range held {
+		markSavedRuntimeID(set, "Item", id)
+	}
+	for _, o := range objects {
+		if id, ok := cityTokenRuntimeID(cityObjectToken(o)); ok {
+			markSavedRuntimeID(set, o.Class, id)
+		}
+	}
+	id := set.LowestClear()
+	if id == 0 {
+		return 0, fmt.Errorf("city document has no free runtime id")
+	}
+	return id, nil
+}
+
+// cityRuntimeIDs is what a town SAVE tells the city constructor about the
+// loaded file: the id each bound member keeps and the ids held (SAV-1371).
+type cityRuntimeIDs struct {
+	kept map[string]uint32
+	held []uint32
+}
+
+// mint is a member's saved id, else the lowest clear id.
+func (r *cityRuntimeIDs) mint(objects []sav.CityObjectData, member mapload.PartyMember) (uint32, error) {
+	if r == nil {
+		return mintCityRuntimeID(objects)
+	}
+	if id, ok := r.kept[member.ID]; ok {
+		return id, nil
+	}
+	return mintCityRuntimeIDHolding(objects, r.held)
+}
+
+// townRuntimeIDs: each actor the loaded file binds keeps its saved id; those
+// and the loaded Item and Effect ids are held before a new member takes the
+// lowest clear id (SAV-TOKEN-034, SAV-1474, SAV-1371, MOVE-ID-016, DIV-1419).
+func townRuntimeIDs(party []mapload.PartyMember, loaded *SnapshotOriginalCity) *cityRuntimeIDs {
+	ids := &cityRuntimeIDs{kept: map[string]uint32{}}
+	if loaded == nil || loaded.Unavailable != "" {
+		return ids
+	}
+	byIdentity := map[uint32]uint32{}
+	for _, o := range loaded.Document.Objects {
+		token := cityObjectToken(o)
+		id, hasID := cityTokenRuntimeID(token)
+		if o.Unit != nil {
+			if identity, ok := cityTokenIdentity(token); ok && hasID && cityGraftActorClass(o.Class) {
+				byIdentity[identity] = id
+			}
+		} else if hasID {
+			ids.held = append(ids.held, id)
+		}
+	}
+	listed := map[string]bool{}
+	for _, p := range party {
+		listed[p.ID] = true
+	}
+	taken := map[uint32]bool{}
+	for _, b := range loaded.Bindings {
+		id := byIdentity[b.Identity]
+		if id != 0 && id <= 0xFFFF && b.PartyID != "" && listed[b.PartyID] && !taken[id] {
+			if _, dup := ids.kept[b.PartyID]; !dup {
+				ids.kept[b.PartyID] = id
+				taken[id] = true
+				ids.held = append(ids.held, id)
+			}
+		}
+	}
+	return ids
+}
+
+// runtimeIDLoads lists the Token-derived records of a loaded document in
+// archive order, the order World LOAD marks their saved ids (SAV-1371).
+func runtimeIDLoads(doc *sav.DocumentData, origins []sav.DocumentObjectOrigin) []sim.RuntimeIDLoad {
+	if doc == nil {
+		return nil
+	}
+	ordered := slices.Clone(origins)
+	slices.SortFunc(ordered, func(a, b sav.DocumentObjectOrigin) int { return cmp.Compare(a.ArchiveIndex, b.ArchiveIndex) })
+	var out []sim.RuntimeIDLoad
+	for _, origin := range ordered {
+		if origin.ObjectIndex == 0 || int(origin.ObjectIndex) > len(doc.Objects) {
+			continue
+		}
+		r := &doc.Objects[origin.ObjectIndex-1]
+		if id, err := savedStructureValue(r, "RuntimeID"); err == nil {
+			out = append(out, sim.RuntimeIDLoad{Saved: id, Sack: r.Class == "Sack"})
+		}
+	}
+	return out
+}
+
+// restoreLoadedRuntimeIDs rebuilds the World's runtime-id allocator from the
+// document a LOAD read; an original SAV and one this engine wrote load alike.
+func restoreLoadedRuntimeIDs(ms *Mission, state *SnapshotSAVDocument, origins []sav.DocumentObjectOrigin) {
+	if state == nil || state.Document == nil {
+		return
+	}
+	var actors []sim.ActorRuntimeIDLoad
+	for _, b := range state.Actors {
+		if b.Retired || b.ObjectIndex == 0 || int(b.ObjectIndex) > len(state.Document.Objects) {
+			continue
+		}
+		if id, err := savedStructureValue(&state.Document.Objects[b.ObjectIndex-1], "RuntimeID"); err == nil {
+			actors = append(actors, sim.ActorRuntimeIDLoad{Entity: b.EntityID, Saved: id})
+		}
+	}
+	ms.World.RestoreActorRuntimeIDs(actors)
+	ms.World.RestoreRuntimeIDs(runtimeIDLoads(state.Document, origins))
+}

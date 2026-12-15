@@ -1,0 +1,281 @@
+package game
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+
+	"againrom/pkg/mod"
+	"againrom/pkg/modrt"
+	"againrom/pkg/ui"
+)
+
+func campaignFieldKey(key string) bool {
+	return key == "AutoGetMission" || key == "landing" || key == "guest" || key == "chapter" ||
+		key == "gold" || key == "class" || key == "sex" || key == "report" || key == "route_color" || rowTableKey(key)
+}
+
+func (s *mapInspectionEdits) campaignRow(w *editorWorkspaceState, n int) (int, error) {
+	for i, m := range w.Project.Missions {
+		if m.Number == n {
+			if m.Off {
+				return -1, fmt.Errorf(s.inspector.word("editor.graph.err.campaign"), n)
+			}
+			if m.ByFileName() {
+				w.Project.Missions[i] = mod.Mission{Mod: m.Mod, File: mod.MissionsFile, Key: s.campaignKey(w, n),
+					Kind: mod.MissionCampaign, Number: n, Map: m.Map, MapBytes: m.MapBytes}
+			}
+			return i, nil
+		}
+	}
+	flow := s.inspector.installFlow()
+	if flow == nil || !flow.campaign.holds(n) {
+		return -1, fmt.Errorf(s.inspector.word("editor.graph.err.campaign"), n)
+	}
+	m := mod.Mission{Mod: w.Package.ID, File: mod.MissionsFile, Kind: mod.MissionCampaign, Number: n, Key: s.campaignKey(w, n)}
+	w.Project.Missions = append(w.Project.Missions, m)
+	return len(w.Project.Missions) - 1, nil
+}
+
+func (s *mapInspectionEdits) campaignKey(w *editorWorkspaceState, n int) string {
+	key := "mission" + strconv.Itoa(n)
+	for suffix := 2; slices.ContainsFunc(w.Project.Missions, func(m mod.Mission) bool { return m.Key == key }); suffix++ {
+		key = fmt.Sprintf("mission%d_%d", n, suffix)
+	}
+	return key
+}
+
+func (s *mapInspectionEdits) campaignFields(scope string) []ui.InspectionField {
+	if s.prepareWorkspace() != nil || s.workspace.Project == nil || s.inspector.mod == nil {
+		return nil
+	}
+	n, _ := strconv.Atoi(strings.TrimPrefix(scope, "campaign."))
+	offers := s.graphOffers()
+	w := cloneWorkspace(s.workspace)
+	i, err := s.campaignRow(w, n)
+	if err != nil {
+		return offers
+	}
+	w.Project.Selected = i
+	w.Package = modPackageSpec(w.Project.Missions[i], w.Package)
+	trial := *s
+	trial.workspace = w
+	var out []ui.InspectionField
+	editable := s.campaignLocked() == nil
+	if editable {
+		out = s.missionLinkFields(n, w.Project.Missions[i])
+	}
+	for _, f := range trial.WorkspaceFields("package") {
+		if campaignFieldKey(f.Key) && (!editable || f.Key != "AutoGetMission") {
+			f.Column = 0
+			out = append(out, f)
+		}
+	}
+	return append(out, offers...)
+}
+
+func (s *mapInspectionEdits) campaignLocked() error {
+	x := s.inspector
+	if x.mod == nil || s.workspace == nil || s.workspace.Project == nil {
+		return fmt.Errorf("%s", x.word("editor.graph.readonly"))
+	}
+	if err := x.modReadOnly(); err != nil {
+		return err
+	}
+	if stock := x.installFlow(); stock == nil || x.graphUnread(stock.campaign) {
+		return fmt.Errorf("%s", x.word("editor.graph.unread"))
+	}
+	return nil
+}
+
+func (s *mapInspectionEdits) setCampaignField(scope, key, value string) (*ui.InspectionDocument, error) {
+	x := s.inspector
+	if err := s.prepareWorkspace(); err != nil {
+		return nil, err
+	}
+	if err := s.campaignLocked(); err != nil {
+		return nil, err
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(scope, "campaign."))
+	if err != nil {
+		return nil, err
+	}
+	switch key {
+	case "place", "number", "remove":
+		if s.addedRow(s.workspace, n) < 0 {
+			return nil, fmt.Errorf(x.word("editor.graph.err.campaign"), n)
+		}
+		if key == "remove" && value != "confirmed" {
+			return nil, &ui.WorkspaceConfirmation{Action: key, Confirm: x.word("editor.graph.remove"), Message: fmt.Sprintf(x.word("editor.graph.removeask"), n)}
+		}
+		return s.changePlace(n, key, value)
+	}
+	return s.changeWorkspace(func(w *editorWorkspaceState) error {
+		return s.editCampaignField(w, n, key, value)
+	})
+}
+
+// editCampaignField sets key of the graph's mission n in w as the Graph
+// page's mission fields set it; the chosen row stays chosen and the game's
+// mod reader admits the rows the edit leaves.
+func (s *mapInspectionEdits) editCampaignField(w *editorWorkspaceState, n int, key, value string) error {
+	x := s.inspector
+	if key == "AutoGetMission" && value == "0" {
+		value = ""
+	}
+	if i := s.addedRow(w, n); i >= 0 && !w.Project.Missions[i].Campaign() && key == "AutoGetMission" {
+		m := w.Project.Missions[i]
+		if err := s.placeMission(w, n, missionPlacement{op: "place", place: addMapForm{afterMission: true, after: m.After}, number: strconv.Itoa(n)}); err != nil {
+			return err
+		}
+	}
+	selected, pack := w.Project.Selected, w.Package
+	i, err := s.campaignRow(w, n)
+	if err != nil {
+		return err
+	}
+	w.Project.Selected = i
+	w.Package = modPackageSpec(w.Project.Missions[i], pack)
+	trial := *s
+	trial.workspace = w
+	switch {
+	case !campaignFieldKey(key):
+		err = fmt.Errorf(x.word("editor.mod.err.packagefield"), key)
+	case key == "landing" || rowTableKey(key):
+		err = trial.editModControl(w, key, value)
+	default:
+		err = trial.editPackageField(w, key, value)
+	}
+	if err != nil {
+		return err
+	}
+	trial.syncModDocument(w, w.Pages, w.Labels, false)
+	edited := w.Package
+	w.Project.Selected, w.Package = selected, pack
+	if selected == i {
+		w.Package = edited
+	}
+	flow, err := s.missionDraft(w)
+	if err != nil {
+		return err
+	}
+	for i, row := range w.Project.Missions {
+		for _, admitted := range flow.missions.Missions {
+			if row.Mod == admitted.Mod && row.Number == admitted.Number && row.RowID() == admitted.RowID() {
+				w.Project.Missions[i] = mod.CloneMission(admitted)
+				break
+			}
+		}
+	}
+	if selected >= 0 {
+		w.Package = modPackageSpec(w.Project.Missions[selected], w.Package)
+	}
+	return nil
+}
+
+// missionDraft admits parsed project rows without publishing files or context.
+func (s *mapInspectionEdits) missionDraft(w *editorWorkspaceState) (*campaignFlow, error) {
+	f, _, err := s.missionFork(w)
+	if err != nil {
+		return nil, err
+	}
+	if f == nil {
+		return nil, fmt.Errorf("%s", s.inspector.word("editor.graph.unbuilt"))
+	}
+	return forkFlow(f), nil
+}
+
+// missionFork is the fork the project rows of w build and the report of the
+// run that built it, published nowhere.
+func (s *mapInspectionEdits) missionFork(w *editorWorkspaceState) (*FrontEnd, ModDataReport, error) {
+	x := s.inspector
+	view := projectView(x.mod.files, w.Project.Files)
+	if x.mod.loaded == nil {
+		return nil, ModDataReport{}, fmt.Errorf("%s", x.word("editor.graph.unbuilt"))
+	}
+	result := *x.mod.loaded
+	if err := x.campaignDraftRows(&result, w, view); err != nil {
+		return nil, ModDataReport{}, err
+	}
+	// The project's install files stand over the mod's own, so a talk text
+	// the draft holds is served to the check.
+	var own, rest []mod.InstallFile
+	for _, f := range result.Files.Files {
+		if f.Mod == x.mod.id {
+			own = append(own, f)
+		} else {
+			rest = append(rest, f)
+		}
+	}
+	own, err := mod.OverlayInstallFiles(x.mod.id, modrt.LanguageFor(x.mod.base), own, view)
+	if err != nil {
+		return nil, ModDataReport{}, err
+	}
+	result.Files.Files = append(rest, own...)
+	return x.admittedFork(result, x.mod.checks)
+}
+
+func (x *MapInspector) campaignDraftRows(result *modrt.Result, w *editorWorkspaceState, view draftView) error {
+	d := w.Project
+	src, err := writeHeld(mod.MissionsFile, d.Source, d.data())
+	if err != nil {
+		return err
+	}
+	look, err := d.textLookup(x.pageLanguage())
+	if err != nil {
+		return err
+	}
+	parsed, err := mod.ParseMissions(w.Package.ID, mod.MissionsFile, src, look, x.pageLanguage())
+	if err != nil {
+		return err
+	}
+	result.Missions, err = x.modMissions(x.mod.description(), parsed.Missions)
+	if err != nil {
+		return err
+	}
+	if err := x.missionFiles(result.Missions.Missions, view); err != nil {
+		return err
+	}
+	if towns, changed, err := d.townsDraft(); changed || err != nil {
+		if err != nil {
+			return err
+		}
+		return withTownRows(w.Package.ID, x.mod.dir, result, towns, view.drafts)
+	}
+	return nil
+}
+
+// withTownRows is result with its offer records replaced by the towns file
+// src, read as the game reads the file, so a check refuses a row with its
+// file and line: a tavern row's mission key and talk resolve against
+// result's missions and the mod's dialogue folder at dir under drafts.
+func withTownRows(id, dir string, result *modrt.Result, src []byte, drafts map[string][]byte) error {
+	records, offers, err := mod.ParseTowns(id, mod.TownsFile, src)
+	if err != nil {
+		return err
+	}
+	talks, err := mod.ModTalks(dir, drafts)
+	if err != nil {
+		return err
+	}
+	result.Towns.Dialogues = maps.Clone(result.Towns.Dialogues)
+	if result.Towns.Dialogues == nil {
+		result.Towns.Dialogues = map[string]map[string][]byte{}
+	}
+	result.Towns.Dialogues[id] = talks
+	if err := mod.ResolveTavernRows(mod.DataReader{Mod: id, Dir: dir}, &result.Data, mod.TownsFile, offers); err != nil {
+		return err
+	}
+	for i := range records {
+		if j := slices.IndexFunc(result.Towns.Records, func(o mod.TownRecord) bool { return o.Entry.ID == records[i].Entry.ID }); j >= 0 {
+			records[i].Dir, records[i].Description = result.Towns.Records[j].Dir, result.Towns.Records[j].Description
+			if records[i].Description != nil {
+				records[i].Entry.Description = result.Towns.Records[j].Entry.Description
+			}
+		}
+	}
+	result.Towns.Records, result.Towns.Offers = records, offers
+	return nil
+}
