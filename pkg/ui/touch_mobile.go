@@ -5,6 +5,8 @@ import (
 	"image/color"
 	"math"
 	"runtime"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -45,9 +47,21 @@ type mobileTouchState struct {
 	pendingInv    bool
 	pendingBook   bool
 	pendingAll    bool
+	pendingLMBRel bool
 	pendingRMBRel bool
 	isPaused      bool
 	winW, winH    int
+}
+
+// ResetMobileTouch сбрасывает все незавершённые жесты (вызывается при сворачивании приложения).
+func ResetMobileTouch() {
+	mobileTouch.hasActive = false
+	mobileTouch.activeOnHUD = false
+	mobileTouch.longFired = false
+	mobileTouch.twoFinger = false
+	mobileTouch.twoDragging = false
+	mobileTouch.pendingLMBRel = false
+	mobileTouch.pendingRMBRel = false
 }
 
 var mobileTouch mobileTouchState
@@ -159,6 +173,11 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 	in.Viewer.MiddleDown = false
 	m.setCursor(in, m.lastX, m.lastY)
 
+	if m.pendingLMBRel {
+		m.pendingLMBRel = false
+		in.PrimaryReleased = true
+		in.Viewer.PrimaryDown = false
+	}
 	if m.pendingRMBRel {
 		m.pendingRMBRel = false
 		in.SecondaryReleased = true
@@ -254,38 +273,56 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 	}
 
 	// Начало касания одним пальцем
-	if !m.hasActive && len(justPressed) == 1 {
+	if !m.hasActive && len(justPressed) >= 1 {
 		id := justPressed[0]
 		tx, ty := ebiten.TouchPosition(id)
-		m.activeID = id
-		m.hasActive = true
-		m.activeOnHUD = !m.inMission || m.isRightHUD(tx)
-		m.startX, m.startY = tx, ty
-		m.startTime = time.Now()
-		m.longFired = false
+		onHUD := !m.inMission || m.isRightHUD(tx)
 		m.setCursor(in, tx, ty)
 
-		if m.activeOnHUD {
+		// Если быстрый тап уже завершился в этом же кадре (или палец исчез из active),
+		// не залипаем в hasActive=true — отпускаем кнопку на следующем тике.
+		instantRelease := inpututil.IsTouchJustReleased(id) || !slices.Contains(active, id)
+		if !instantRelease {
+			m.activeID = id
+			m.hasActive = true
+			m.activeOnHUD = onHUD
+			m.startX, m.startY = tx, ty
+			m.startTime = time.Now()
+			m.longFired = false
+		}
+
+		if onHUD {
 			in.PrimaryPressed = true
 			in.Viewer.PrimaryDown = true
+			if instantRelease {
+				m.pendingLMBRel = true
+			}
 			return
 		}
 
 		switch m.mode {
 		case touchModeCam:
-			in.Viewer.MiddleDown = true
+			in.Viewer.MiddleDown = !instantRelease
 		case touchModeGo:
 			in.SecondaryPressed = true
 			in.Viewer.SecondaryDown = true
+			if instantRelease {
+				m.pendingRMBRel = true
+			}
 		default:
 			in.PrimaryPressed = true
 			in.Viewer.PrimaryDown = true
+			if instantRelease {
+				m.pendingLMBRel = true
+			}
 		}
 		return
 	}
 
 	if m.hasActive {
-		if inpututil.IsTouchJustReleased(m.activeID) {
+		// Защита от залипания при системных жестах iPadOS (свайп уведомлений/Home Bar):
+		// если activeID пропал из active даже без IsTouchJustReleased — принудительно отпускаем!
+		if inpututil.IsTouchJustReleased(m.activeID) || !slices.Contains(active, m.activeID) {
 			wasHUD := m.activeOnHUD
 			m.hasActive = false
 			m.activeOnHUD = false
@@ -396,14 +433,22 @@ func drawTriangle(screen *ebiten.Image, x1, y1, x2, y2, x3, y3 float32, c color.
 	for i := range vs {
 		vs[i].ColorR, vs[i].ColorG, vs[i].ColorB, vs[i].ColorA = cr, cg, cb, ca
 	}
-	screen.DrawTriangles(vs, is, whiteSubImage, &ebiten.DrawTrianglesOptions{AntiAlias: true})
+	screen.DrawTriangles(vs, is, getWhiteSubImage(), &ebiten.DrawTrianglesOptions{AntiAlias: true})
 }
 
-var whiteSubImage = func() *ebiten.Image {
-	img := ebiten.NewImage(3, 3)
-	img.Fill(color.White)
-	return img.SubImage(image.Rect(1, 1, 2, 2)).(*ebiten.Image)
-}()
+var (
+	whiteSubOnce  sync.Once
+	whiteSubImage *ebiten.Image
+)
+
+func getWhiteSubImage() *ebiten.Image {
+	whiteSubOnce.Do(func() {
+		img := ebiten.NewImage(3, 3)
+		img.Fill(color.White)
+		whiteSubImage = img.SubImage(image.Rect(1, 1, 2, 2)).(*ebiten.Image)
+	})
+	return whiteSubImage
+}
 
 func drawGlyph(screen *ebiten.Image, id string, r image.Rectangle, paused bool, mode touchMode, open bool) {
 	cx := float32(r.Min.X+r.Max.X) * 0.5

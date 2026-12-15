@@ -1,14 +1,24 @@
 import UIKit
+import AVFoundation
 import Againrommobile
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try? session.setActive(true)
+    }
+
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
     ) -> Bool {
+        configureAudioSession()
+        application.isIdleTimerDisabled = true
+
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         let assetsDir = docs.appendingPathComponent("rom2", isDirectory: true)
@@ -34,10 +44,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationWillResignActive(_ application: UIApplication) {
+        AgainrommobileFlush()
         (window?.rootViewController as? GameViewController)?.suspendGame()
     }
 
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        AgainrommobileFlush()
+    }
+
     func applicationDidBecomeActive(_ application: UIApplication) {
+        configureAudioSession()
         (window?.rootViewController as? GameViewController)?.resumeGame()
     }
 }
@@ -45,5 +61,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 class GameViewController: AgainrommobileEbitenViewController {
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
 }

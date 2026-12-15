@@ -3,10 +3,12 @@
 package againrommobile
 
 import (
+	"errors"
 	"fmt"
 	"image/color"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 
@@ -29,9 +31,24 @@ var (
 // до создания EbitenView / MobileEbitenViewController.
 func Init(assetsDir, savesDir string) {
 	initOnce.Do(func() {
+		// Защита от iOS jetsam (OOM-вылетов на iPad с 4 ГБ RAM)
+		debug.SetGCPercent(75)
+		debug.SetMemoryLimit(768 << 20)
 		shell.configure(assetsDir, savesDir)
 		mobile.SetGame(shell)
 	})
+}
+
+// Flush сохраняет фоновые данные при сворачивании приложения на iOS/Android
+// и сбрасывает активные касания, чтобы после возврата управление не залипало.
+func Flush() {
+	ui.ResetMobileTouch()
+	shell.mu.Lock()
+	app := shell.app
+	shell.mu.Unlock()
+	if app != nil {
+		app.FlushBackground()
+	}
 }
 
 // Reload позволяет пересканировать папку ресурсов после того, как пользователь
@@ -144,7 +161,13 @@ func (s *mobileShell) Update() error {
 	app := s.app
 	s.mu.Unlock()
 	if app != nil {
-		return app.Update()
+		err := app.Update()
+		// На iOS/Android возврат ebiten.Termination навсегда замораживает
+		// игровой цикл на последнем кадре — перехватываем его и остаёмся в игре.
+		if errors.Is(err, ebiten.Termination) {
+			return nil
+		}
+		return err
 	}
 	// Тап по экрану-инструкции перепроверяет наличие файлов игры
 	if len(inpututil.AppendJustPressedTouchIDs(nil)) > 0 || inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
