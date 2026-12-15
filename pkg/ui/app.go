@@ -4348,6 +4348,9 @@ func (a *App) cursorPlacement() (CursorPlacement, bool) {
 // mission logical frame: the mission pointer is drawn 1:1 in mission-frame
 // pixels and that frame receives its own uniform fit (see DIV-249, DIV-211).
 func (a *App) drawCursor(screen *ebiten.Image) {
+	if isMobileOS() {
+		return
+	}
 	c, ok := a.cursorPlacement()
 	if !ok {
 		return

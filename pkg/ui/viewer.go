@@ -3865,6 +3865,9 @@ var blitPointerLayer = func(dst, img *ebiten.Image, op *ebiten.DrawImageOptions,
 }
 
 func (v *Viewer) drawPointer(dst *ebiten.Image, scale, originX, originY float64) {
+	if isMobileOS() {
+		return
+	}
 	finalFrameFilter = v.canvasFilter()
 	place := func(at image.Point) (float64, float64) {
 		return originX + float64(at.X)*scale, originY + float64(at.Y)*scale
