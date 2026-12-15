@@ -10,7 +10,7 @@ targets:
     sources:
       - path: Sources
     dependencies:
-      - framework: Frameworks/AgainromCore.xcframework
+      - framework: Frameworks/Againrommobile.xcframework
         embed: false
     settings:
       base:

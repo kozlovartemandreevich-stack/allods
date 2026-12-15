@@ -1,5 +1,5 @@
 import UIKit
-import AgainromCore
+import Againrommobile
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -42,7 +42,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-class GameViewController: EbitenViewController {
+class GameViewController: AgainrommobileEbitenViewController {
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
