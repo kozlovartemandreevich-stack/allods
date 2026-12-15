@@ -1,5 +1,5 @@
 import UIKit
-import Againrom
+import AgainromCore
 
 @main
 class AppDelegate: UIResponder, UIApplicationDelegate {

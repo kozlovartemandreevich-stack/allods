@@ -76,13 +76,13 @@ jobs:
           brew install xcodegen
           go install github.com/hajimehoshi/ebiten/v2/cmd/ebitenmobile@v2.10.5
 
-      - name: Build Againrom.xcframework (iOS/iPadOS ARM64)
+      - name: Build AgainromCore.xcframework (iOS/iPadOS ARM64)
         run: |
           mkdir -p mobile/ios/Frameworks
           ebitenmobile bind \
             -target ios \
             -iosversion 15.0 \
-            -o mobile/ios/Frameworks/Againrom.xcframework \
+            -o mobile/ios/Frameworks/AgainromCore.xcframework \
             ./mobile/againrommobile
 
       - name: Generate Xcode project & build unsigned IPA
