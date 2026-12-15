@@ -108,6 +108,7 @@ func (s *mobileShell) tryLoad() {
 	}
 
 	game.SetSoundOptions(game.SoundOptions{Enabled: true, Volume: 100})
+	ebiten.SetCursorMode(ebiten.CursorModeHidden)
 	front, err := game.NewFrontEnd(assetsDir)
 	if err != nil {
 		s.mu.Lock()
@@ -117,6 +118,8 @@ func (s *mobileShell) tryLoad() {
 		s.mu.Unlock()
 		return
 	}
+	// Отключаем диагностические крестики разработчика (Objects/Units/Statics)
+	front.Markers = game.Markers{}
 
 	app := front.App("Allods II (AgainROM)")
 	front.ConfigureSaveSeams(app, game.SaveStore{Dir: savesDir}, game.OriginalStore{Dir: assetsDir}, nil)
