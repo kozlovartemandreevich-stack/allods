@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 )
@@ -21,14 +20,13 @@ const (
 	touchModeCam                  // Перетаскивание 1 пальцем двигает камеру
 )
 
-// mobileTouchState реализует прямое сенсорное управление на iOS/Android:
-// - полностью скрывает курсор мыши и удерживает координаты последней точки касания;
-// - рисует компактную горизонтальную панель в левом верхнем углу (не перекрывая правый HUD игры);
-// - нажатия по правой панели HUD всегда работают как прямой клик (LMB) даже в режиме GO/CAM.
+// mobileTouchState реализует прямое сенсорное управление на iOS/Android
+// с аутентичной кованой бронзово-золотой панелью в стиле «Аллодов II».
 type mobileTouchState struct {
 	mode          touchMode
 	panelOpen     bool
 	initialized   bool
+	inMission     bool
 	activeID      ebiten.TouchID
 	hasActive     bool
 	activeOnHUD   bool
@@ -55,60 +53,44 @@ type mobileTouchState struct {
 var mobileTouch mobileTouchState
 
 type touchButton struct {
-	id    string
-	label string
-	rect  image.Rectangle
+	id   string
+	rect image.Rectangle
 }
 
 func isMobileOS() bool {
 	return runtime.GOOS == "android" || runtime.GOOS == "ios"
 }
 
-// buttons располагает компактную панель в ЛЕВОМ ВЕРХНЕМ углу,
-// чтобы никогда не перекрывать правую бронзовую панель интерфейса «Аллодов II».
+// buttons располагает компактную резную панель в левом верхнем углу.
+// Вне миссии (главное меню / город / лавка) показывается только кнопка «Назад/Меню»,
+// чтобы не загромождать оригинальные экраны «Аллодов II».
 func (m *mobileTouchState) buttons() []touchButton {
 	if m.winW <= 0 || m.winH <= 0 {
 		return nil
 	}
-	const bh, gap, padX, padY = 34, 6, 14, 12
+	const sz, gap, padX, padY = 40, 6, 14, 12
 	x := padX
 	y := padY
+
+	if !m.inMission {
+		return []touchButton{
+			{id: "menu", rect: image.Rect(x, y, x+sz, y+sz)},
+		}
+	}
+
 	btns := []touchButton{
-		{id: "toggle", label: "[=]", rect: image.Rect(x, y, x+42, y+bh)},
+		{id: "toggle", rect: image.Rect(x, y, x+32, y+sz)},
 	}
 	if !m.panelOpen {
 		return btns
 	}
-	x += 42 + gap
-
-	modeLabel := "SEL"
-	if m.mode == touchModeGo {
-		modeLabel = "GO!"
-	} else if m.mode == touchModeCam {
-		modeLabel = "CAM"
-	}
-	pauseLabel := "PAUSE"
-	if m.isPaused {
-		pauseLabel = "PLAY>"
-	}
-	items := []struct {
-		id, label string
-		w         int
-	}{
-		{"pause", pauseLabel, 64},
-		{"mode", modeLabel, 54},
-		{"all", "ALL", 46},
-		{"inv", "INV", 46},
-		{"magic", "MAG", 46},
-		{"menu", "MENU", 54},
-	}
-	for _, it := range items {
+	x += 32 + gap
+	for _, id := range []string{"pause", "mode", "all", "inv", "magic", "menu"} {
 		btns = append(btns, touchButton{
-			id:    it.id,
-			label: it.label,
-			rect:  image.Rect(x, y, x+it.w, y+bh),
+			id:   id,
+			rect: image.Rect(x, y, x+sz, y+sz),
 		})
-		x += it.w + gap
+		x += sz + gap
 	}
 	return btns
 }
@@ -126,7 +108,7 @@ func (m *mobileTouchState) hitButton(x, y int) (string, bool) {
 // isRightHUD проверяет, попал ли тап в правую оригинальную панель «Аллодов II»
 // (миникарта, портрет, кнопки приказов) — там всегда нужен прямой клик (LMB).
 func (m *mobileTouchState) isRightHUD(x int) bool {
-	return m.winW > 300 && x >= m.winW-180
+	return m.inMission && m.winW > 300 && x >= m.winW-180
 }
 
 func (m *mobileTouchState) setCursor(in *appInput, x, y int) {
@@ -212,7 +194,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 	justPressed := inpututil.AppendJustPressedTouchIDs(nil)
 	active := ebiten.AppendTouchIDs(nil)
 
-	// Проверка нажатия верхней тач-панели
+	// Проверка нажатия кованой тач-панели
 	for _, id := range justPressed {
 		tx, ty := ebiten.TouchPosition(id)
 		if btnID, ok := m.hitButton(tx, ty); ok {
@@ -236,8 +218,8 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		}
 	}
 
-	// Жест двумя пальцами: сдвиг > 10px = перетаскивание карты, короткий тап = ПКМ
-	if len(active) >= 2 {
+	// Жест двумя пальцами на миссии: сдвиг > 10px = камера, короткий тап = ПКМ
+	if m.inMission && len(active) >= 2 {
 		x0, y0 := ebiten.TouchPosition(active[0])
 		x1, y1 := ebiten.TouchPosition(active[1])
 		cx, cy := (x0+x1)/2, (y0+y1)/2
@@ -277,7 +259,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		tx, ty := ebiten.TouchPosition(id)
 		m.activeID = id
 		m.hasActive = true
-		m.activeOnHUD = m.isRightHUD(tx)
+		m.activeOnHUD = !m.inMission || m.isRightHUD(tx)
 		m.startX, m.startY = tx, ty
 		m.startTime = time.Now()
 		m.longFired = false
@@ -353,31 +335,192 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 	}
 }
 
-// drawMobileTouchOverlay рисует компактную полупрозрачную панель в левом верхнем углу.
-func drawMobileTouchOverlay(screen *ebiten.Image, paused bool) {
+// --- Аутентичная отрисовка бронзово-золотой фэнтезийной панели «Аллодов II» ---
+
+var (
+	allodsShadow    = color.RGBA{R: 12, G: 8, B: 6, A: 225}
+	allodsObsidian  = color.RGBA{R: 34, G: 24, B: 18, A: 230}
+	allodsInnerDark = color.RGBA{R: 22, G: 15, B: 11, A: 240}
+	allodsBronze    = color.RGBA{R: 132, G: 94, B: 46, A: 255}
+	allodsGoldHi    = color.RGBA{R: 224, G: 178, B: 96, A: 255}
+	allodsGoldDim   = color.RGBA{R: 92, G: 62, B: 28, A: 255}
+	allodsIconGold  = color.RGBA{R: 238, G: 202, B: 126, A: 255}
+	allodsRubyBg    = color.RGBA{R: 108, G: 28, B: 18, A: 240}
+	allodsRubyHi    = color.RGBA{R: 246, G: 162, B: 88, A: 255}
+	allodsAmberBg   = color.RGBA{R: 142, G: 84, B: 16, A: 245}
+	allodsAmberHi   = color.RGBA{R: 255, G: 226, B: 124, A: 255}
+	allodsSapphBg   = color.RGBA{R: 24, G: 64, B: 106, A: 240}
+	allodsSapphHi   = color.RGBA{R: 138, G: 210, B: 250, A: 255}
+	allodsAmethyst  = color.RGBA{R: 86, G: 44, B: 124, A: 240}
+)
+
+func drawBevelPlate(screen *ebiten.Image, r image.Rectangle, fill, hi, lo color.RGBA) {
+	x, y := float32(r.Min.X), float32(r.Min.Y)
+	w, h := float32(r.Dx()), float32(r.Dy())
+
+	// Внешняя тень
+	vector.DrawFilledRect(screen, x+2, y+2, w, h, allodsShadow, false)
+	// Основной фон
+	vector.DrawFilledRect(screen, x, y, w, h, fill, false)
+	// Внутренняя углублённая кайма
+	vector.DrawFilledRect(screen, x+3, y+3, w-6, h-6, color.RGBA{
+		R: uint8(max(0, int(fill.R)-10)),
+		G: uint8(max(0, int(fill.G)-8)),
+		B: uint8(max(0, int(fill.B)-6)),
+		A: fill.A,
+	}, false)
+
+	// 3D-скос (верх + лево = золото, низ + право = тёмная бронза)
+	vector.StrokeLine(screen, x, y+0.75, x+w, y+0.75, 1.5, hi, false)
+	vector.StrokeLine(screen, x+0.75, y, x+0.75, y+h, 1.5, hi, false)
+	vector.StrokeLine(screen, x, y+h-0.75, x+w, y+h-0.75, 1.5, lo, false)
+	vector.StrokeLine(screen, x+w-0.75, y, x+w-0.75, y+h, 1.5, lo, false)
+
+	// Тонкая внутренняя золотая окантовка
+	vector.StrokeRect(screen, x+2.5, y+2.5, w-5, h-5, 1, allodsBronze, false)
+
+	// 4 кованые золотые заклёпки по углам
+	for _, p := range [][2]float32{{x + 3.5, y + 3.5}, {x + w - 3.5, y + 3.5}, {x + 3.5, y + h - 3.5}, {x + w - 3.5, y + h - 3.5}} {
+		vector.DrawFilledCircle(screen, p[0], p[1], 1.4, hi, false)
+	}
+}
+
+func drawTriangle(screen *ebiten.Image, x1, y1, x2, y2, x3, y3 float32, c color.RGBA) {
+	var p vector.Path
+	p.MoveTo(x1, y1)
+	p.LineTo(x2, y2)
+	p.LineTo(x3, y3)
+	p.Close()
+	vs, is := p.AppendVerticesAndIndicesForFilling(nil, nil)
+	cr, cg, cb, ca := float32(c.R)/255, float32(c.G)/255, float32(c.B)/255, float32(c.A)/255
+	for i := range vs {
+		vs[i].ColorR, vs[i].ColorG, vs[i].ColorB, vs[i].ColorA = cr, cg, cb, ca
+	}
+	screen.DrawTriangles(vs, is, whiteSubImage, &ebiten.DrawTrianglesOptions{AntiAlias: true})
+}
+
+var whiteSubImage = func() *ebiten.Image {
+	img := ebiten.NewImage(3, 3)
+	img.Fill(color.White)
+	return img.SubImage(image.Rect(1, 1, 2, 2)).(*ebiten.Image)
+}()
+
+func drawGlyph(screen *ebiten.Image, id string, r image.Rectangle, paused bool, mode touchMode, open bool) {
+	cx := float32(r.Min.X+r.Max.X) * 0.5
+	cy := float32(r.Min.Y+r.Max.Y) * 0.5
+	ink := allodsIconGold
+
+	switch id {
+	case "toggle":
+		// Золотой ромб-застёжка с камнем
+		if open {
+			drawTriangle(screen, cx-5, cy, cx+4, cy-6, cx+4, cy+6, ink)
+		} else {
+			drawTriangle(screen, cx+5, cy, cx-4, cy-6, cx-4, cy+6, ink)
+		}
+		vector.DrawFilledCircle(screen, cx, cy, 2, allodsAmethyst, true)
+
+	case "pause":
+		if paused {
+			// Активная пауза включена -> сияющий золотой треугольник «Продолжить»
+			drawTriangle(screen, cx-5, cy-8, cx+8, cy, cx-5, cy+8, allodsAmberHi)
+		} else {
+			// Две кованые золотые пластины паузы
+			vector.DrawFilledRect(screen, cx-7, cy-8, 5, 16, ink, false)
+			vector.DrawFilledRect(screen, cx+2, cy-8, 5, 16, ink, false)
+		}
+
+	case "mode":
+		switch mode {
+		case touchModeSel:
+			// Золотая рамка выделения с уголками + ромб в центре
+			vector.StrokeRect(screen, cx-9, cy-9, 18, 18, 1.8, ink, false)
+			vector.DrawFilledCircle(screen, cx, cy, 3, ink, true)
+		case touchModeGo:
+			// Кованый меч (идти / атаковать)
+			vector.StrokeLine(screen, cx-8, cy+8, cx+8, cy-8, 3.0, allodsRubyHi, true)
+			vector.StrokeLine(screen, cx-6, cy+1, cx-1, cy+6, 2.5, ink, true)
+			vector.DrawFilledCircle(screen, cx-8, cy+8, 2.4, ink, true)
+		case touchModeCam:
+			// Роза ветров (камера)
+			vector.StrokeLine(screen, cx-9, cy, cx+9, cy, 2.0, allodsSapphHi, true)
+			vector.StrokeLine(screen, cx, cy-9, cx, cy+9, 2.0, allodsSapphHi, true)
+			drawTriangle(screen, cx, cy-11, cx-3.5, cy-6, cx+3.5, cy-6, allodsSapphHi)
+			drawTriangle(screen, cx, cy+11, cx-3.5, cy+6, cx+3.5, cy+6, allodsSapphHi)
+			drawTriangle(screen, cx-11, cy, cx-6, cy-3.5, cx-6, cy+3.5, allodsSapphHi)
+			drawTriangle(screen, cx+11, cy, cx+6, cy-3.5, cx+6, cy+3.5, allodsSapphHi)
+		}
+
+	case "all":
+		// Отряд (три золотых силуэта / щита)
+		for _, dx := range []float32{-8, 0, 8} {
+			dy := float32(2)
+			if dx == 0 {
+				dy = -1
+			}
+			vector.DrawFilledCircle(screen, cx+dx, cy-5+dy, 3.0, ink, true)
+			vector.DrawFilledRect(screen, cx+dx-3, cy-1+dy, 6, 8, ink, false)
+		}
+
+	case "inv":
+		// Котомка / мешок с золотой завязкой
+		vector.DrawFilledCircle(screen, cx, cy+3, 8.5, ink, true)
+		vector.DrawFilledRect(screen, cx-4.5, cy-8, 9, 4, ink, false)
+		vector.StrokeLine(screen, cx-6, cy-4, cx+6, cy-4, 2.2, allodsInnerDark, false)
+		vector.DrawFilledCircle(screen, cx, cy+3, 3.0, allodsObsidian, true)
+
+	case "magic":
+		// Магическая восьмиконечная звезда / аметистовый кристалл
+		vector.DrawFilledCircle(screen, cx, cy, 9.5, allodsAmethyst, true)
+		drawTriangle(screen, cx, cy-10, cx-4, cy+2, cx+4, cy+2, ink)
+		drawTriangle(screen, cx, cy+10, cx-4, cy-2, cx+4, cy-2, ink)
+		drawTriangle(screen, cx-10, cy, cx+2, cy-4, cx+2, cy+4, ink)
+		drawTriangle(screen, cx+10, cy, cx-2, cy-4, cx-2, cy+4, ink)
+		vector.DrawFilledCircle(screen, cx, cy, 2.5, allodsAmberHi, true)
+
+	case "menu":
+		// Резной бронзовый свиток / 3 золотые полосы с наконечниками
+		for _, dy := range []float32{-6, 0, 6} {
+			vector.StrokeLine(screen, cx-8, cy+dy, cx+8, cy+dy, 2.4, ink, false)
+			vector.DrawFilledCircle(screen, cx-9, cy+dy, 1.5, allodsGoldHi, false)
+			vector.DrawFilledCircle(screen, cx+9, cy+dy, 1.5, allodsGoldHi, false)
+		}
+	}
+}
+
+// drawMobileTouchOverlay рисует аутентичную кованую бронзово-золотую панель в стиле «Аллодов II».
+func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 	if !isMobileOS() || screen == nil {
 		return
 	}
 	b := screen.Bounds()
 	mobileTouch.winW, mobileTouch.winH = b.Dx(), b.Dy()
 	mobileTouch.isPaused = paused
-	for _, btn := range mobileTouch.buttons() {
-		bg := color.RGBA{R: 20, G: 16, B: 12, A: 200}
-		border := color.RGBA{R: 166, G: 124, B: 72, A: 235}
+	mobileTouch.inMission = inMission
+
+	btns := mobileTouch.buttons()
+	if len(btns) == 0 {
+		return
+	}
+
+	// Общая резная каменная/бронзовая плашка-подложка под всей панелью
+	bar := btns[0].rect
+	for _, btn := range btns[1:] {
+		bar = bar.Union(btn.rect)
+	}
+	frameRect := image.Rect(bar.Min.X-5, bar.Min.Y-5, bar.Max.X+5, bar.Max.Y+5)
+	drawBevelPlate(screen, frameRect, allodsInnerDark, allodsBronze, allodsShadow)
+
+	for _, btn := range btns {
+		fill, hi, lo := allodsObsidian, allodsGoldHi, allodsGoldDim
 		if btn.id == "pause" && paused {
-			bg = color.RGBA{R: 175, G: 110, B: 18, A: 235}
-			border = color.RGBA{R: 255, G: 225, B: 120, A: 255}
+			fill, hi, lo = allodsAmberBg, allodsAmberHi, allodsBronze
 		} else if btn.id == "mode" && mobileTouch.mode == touchModeGo {
-			bg = color.RGBA{R: 140, G: 44, B: 20, A: 225}
-			border = color.RGBA{R: 250, G: 185, B: 100, A: 250}
+			fill, hi, lo = allodsRubyBg, allodsRubyHi, allodsGoldDim
 		} else if btn.id == "mode" && mobileTouch.mode == touchModeCam {
-			bg = color.RGBA{R: 24, G: 90, B: 130, A: 225}
-			border = color.RGBA{R: 130, G: 210, B: 250, A: 250}
+			fill, hi, lo = allodsSapphBg, allodsSapphHi, allodsGoldDim
 		}
-		x, y := float32(btn.rect.Min.X), float32(btn.rect.Min.Y)
-		w, h := float32(btn.rect.Dx()), float32(btn.rect.Dy())
-		vector.DrawFilledRect(screen, x, y, w, h, bg, false)
-		vector.StrokeRect(screen, x, y, w, h, 1.5, border, false)
-		ebitenutil.DebugPrintAt(screen, btn.label, btn.rect.Min.X+10, btn.rect.Min.Y+9)
+		drawBevelPlate(screen, btn.rect, fill, hi, lo)
+		drawGlyph(screen, btn.id, btn.rect, paused, mobileTouch.mode, mobileTouch.panelOpen)
 	}
 }
