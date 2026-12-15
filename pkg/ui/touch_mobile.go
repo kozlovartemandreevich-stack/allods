@@ -42,10 +42,13 @@ type mobileTouchState struct {
 	twoStartX     int
 	twoStartY     int
 	twoDragging   bool
-	pendingKey    ebiten.Key
 	pendingEsc    bool
-	pendingEnter  bool
+	pendingPause  bool
+	pendingInv    bool
+	pendingBook   bool
+	pendingAll    bool
 	pendingRMBRel bool
+	isPaused      bool
 	winW, winH    int
 }
 
@@ -84,15 +87,20 @@ func (m *mobileTouchState) buttons() []touchButton {
 	} else if m.mode == touchModeCam {
 		modeLabel = "CAM"
 	}
+	pauseLabel := "PAUSE"
+	if m.isPaused {
+		pauseLabel = "PLAY>"
+	}
 	items := []struct {
 		id, label string
 		w         int
 	}{
-		{"mode", modeLabel, 56},
-		{"pause", "PAUSE", 60},
-		{"menu", "MENU", 54},
+		{"pause", pauseLabel, 64},
+		{"mode", modeLabel, 54},
+		{"all", "ALL", 46},
 		{"inv", "INV", 46},
 		{"magic", "MAG", 46},
+		{"menu", "MENU", 54},
 	}
 	for _, it := range items {
 		btns = append(btns, touchButton{
@@ -180,15 +188,25 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		in.AnyKey = true
 		m.pendingEsc = false
 	}
-	if m.pendingEnter {
-		in.Enter = true
+	if m.pendingPause {
+		in.Pause = true
 		in.AnyKey = true
-		m.pendingEnter = false
+		m.pendingPause = false
 	}
-	if m.pendingKey != 0 {
-		in.Keys = append(in.Keys, m.pendingKey)
+	if m.pendingInv {
+		in.Inventory = true
 		in.AnyKey = true
-		m.pendingKey = 0
+		m.pendingInv = false
+	}
+	if m.pendingBook {
+		in.Book = true
+		in.AnyKey = true
+		m.pendingBook = false
+	}
+	if m.pendingAll {
+		in.SelectAll = true
+		in.AnyKey = true
+		m.pendingAll = false
 	}
 
 	justPressed := inpututil.AppendJustPressedTouchIDs(nil)
@@ -204,13 +222,15 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			case "mode":
 				m.mode = (m.mode + 1) % 3
 			case "pause":
-				m.pendingKey = ebiten.KeySpace
+				m.pendingPause = true
+			case "all":
+				m.pendingAll = true
 			case "menu":
 				m.pendingEsc = true
 			case "inv":
-				m.pendingKey = ebiten.KeyI
+				m.pendingInv = true
 			case "magic":
-				m.pendingKey = ebiten.KeyB
+				m.pendingBook = true
 			}
 			return
 		}
@@ -334,16 +354,20 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 }
 
 // drawMobileTouchOverlay рисует компактную полупрозрачную панель в левом верхнем углу.
-func drawMobileTouchOverlay(screen *ebiten.Image) {
+func drawMobileTouchOverlay(screen *ebiten.Image, paused bool) {
 	if !isMobileOS() || screen == nil {
 		return
 	}
 	b := screen.Bounds()
 	mobileTouch.winW, mobileTouch.winH = b.Dx(), b.Dy()
+	mobileTouch.isPaused = paused
 	for _, btn := range mobileTouch.buttons() {
 		bg := color.RGBA{R: 20, G: 16, B: 12, A: 200}
 		border := color.RGBA{R: 166, G: 124, B: 72, A: 235}
-		if btn.id == "mode" && mobileTouch.mode == touchModeGo {
+		if btn.id == "pause" && paused {
+			bg = color.RGBA{R: 175, G: 110, B: 18, A: 235}
+			border = color.RGBA{R: 255, G: 225, B: 120, A: 255}
+		} else if btn.id == "mode" && mobileTouch.mode == touchModeGo {
 			bg = color.RGBA{R: 140, G: 44, B: 20, A: 225}
 			border = color.RGBA{R: 250, G: 185, B: 100, A: 250}
 		} else if btn.id == "mode" && mobileTouch.mode == touchModeCam {

@@ -4035,7 +4035,7 @@ func (a *App) composeScreen() (*image.RGBA, error) {
 // Town-family screens retain their native 640x480 composition and are fitted
 // uniformly. Mission screens alone expand their mission logical frame.
 func (a *App) Draw(screen *ebiten.Image) {
-	defer drawMobileTouchOverlay(screen)
+	defer func() { drawMobileTouchOverlay(screen, a.flow.stopped) }()
 	defer a.captureScreenshot(screen)
 	if a.cutscene != nil {
 		a.drawCutscene(screen)
