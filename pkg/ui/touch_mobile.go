@@ -24,10 +24,19 @@ const (
 	touchModeCam                  // Перетаскивание 1 пальцем двигает камеру
 )
 
+type singleTouchPhase int
+
+const (
+	singlePending singleTouchPhase = iota // Палец коснулся карты: ждём сдвиг (камера) или удержание (выделение рамкой)
+	singlePan                             // Сразу потянули -> плавное движение экрана (камеры) с инерцией
+	singleSelect                          // Удержали >= 280мс -> выделение персонажей рамкой (LMB зажат)
+)
+
 // mobileTouchState реализует прямое сенсорное управление на iOS/Android
 // с аутентичной кованой бронзово-золотой панелью в стиле «Аллодов II».
 type mobileTouchState struct {
 	mode          touchMode
+	singlePhase   singleTouchPhase
 	panelOpen     bool
 	initialized   bool
 	inMission     bool
@@ -67,6 +76,7 @@ type mobileTouchState struct {
 func ResetMobileTouch() {
 	mobileTouch.hasActive = false
 	mobileTouch.activeOnHUD = false
+	mobileTouch.singlePhase = singlePending
 	mobileTouch.longFired = false
 	mobileTouch.twoFinger = false
 	mobileTouch.twoDragging = false
@@ -394,9 +404,11 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			m.activeID = id
 			m.hasActive = true
 			m.activeOnHUD = onHUD
+			m.singlePhase = singlePending
 			m.startX, m.startY = tx, ty
 			m.startTime = time.Now()
 			m.longFired = false
+			m.panVelX, m.panVelY = 0, 0
 		}
 
 		if onHUD {
@@ -410,6 +422,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 
 		switch m.mode {
 		case touchModeCam:
+			m.singlePhase = singlePan
 			in.Viewer.MiddleDown = !instantRelease
 		case touchModeGo:
 			in.SecondaryPressed = true
@@ -418,9 +431,13 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 				m.pendingRMBRel = true
 			}
 		default:
-			in.PrimaryPressed = true
-			in.Viewer.PrimaryDown = true
+			// В основном режиме:
+			// - быстрый тап -> клик ЛКМ (выбрать персонажа)
+			// - сразу повести пальцем -> двигать экран (камеру)
+			// - долго держать (>= 280мс) и вести -> выделение персонажей рамкой
 			if instantRelease {
+				in.PrimaryPressed = true
+				in.Viewer.PrimaryDown = true
 				m.pendingLMBRel = true
 			}
 		}
@@ -432,24 +449,38 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		// если activeID пропал из active даже без IsTouchJustReleased — принудительно отпускаем!
 		if inpututil.IsTouchJustReleased(m.activeID) || !slices.Contains(active, m.activeID) {
 			wasHUD := m.activeOnHUD
+			phase := m.singlePhase
 			m.hasActive = false
 			m.activeOnHUD = false
+			m.singlePhase = singlePending
 			m.setCursor(in, m.lastX, m.lastY)
 			if wasHUD {
 				in.PrimaryReleased = true
 				in.Viewer.PrimaryDown = false
-			} else if m.mode == touchModeCam {
+			} else if m.mode == touchModeCam || phase == singlePan {
 				in.Viewer.MiddleDown = false
-			} else if m.longFired || m.mode == touchModeGo {
+				if math.Hypot(m.panVelX, m.panVelY) > 1.5 {
+					m.panCoasting = true
+					m.panCoastX = float64(m.lastX)
+					m.panCoastY = float64(m.lastY)
+				}
+			} else if m.mode == touchModeGo {
 				in.SecondaryReleased = true
 				in.Viewer.SecondaryDown = false
-			} else {
+			} else if phase == singleSelect {
 				in.PrimaryReleased = true
 				in.Viewer.PrimaryDown = false
+			} else {
+				// Короткий тап по карте -> обычный клик ЛКМ (выбрать юнита)
+				m.setCursor(in, m.startX, m.startY)
+				in.PrimaryPressed = true
+				in.Viewer.PrimaryDown = true
+				m.pendingLMBRel = true
 			}
 			m.longFired = false
 			return
 		}
+		prevX, prevY := m.lastX, m.lastY
 		tx, ty := ebiten.TouchPosition(m.activeID)
 		if tx > 0 || ty > 0 {
 			m.setCursor(in, tx, ty)
@@ -460,22 +491,43 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			return
 		}
 		if m.mode == touchModeCam {
+			dx, dy := float64(m.lastX-prevX), float64(m.lastY-prevY)
+			m.panVelX = m.panVelX*0.55 + dx*0.45
+			m.panVelY = m.panVelY*0.55 + dy*0.45
 			in.Viewer.MiddleDown = true
 			return
 		}
+		if m.mode == touchModeGo {
+			in.Viewer.SecondaryDown = true
+			return
+		}
 
-		// Долгое нажатие (>340мс без сдвига) -> ПКМ (идти / атаковать)
+		// Основной режим (touchModeSel):
+		// 1) Сразу потянули (>= 10pt) -> двигаем экран (камеру)
+		// 2) Удержали на месте (>= 280мс) -> включаем выделение персонажей рамкой (LMB зажат)
+		sc := m.uiScale()
 		dist := math.Hypot(float64(m.lastX-m.startX), float64(m.lastY-m.startY))
-		if m.mode == touchModeSel && !m.longFired && dist < 14*m.uiScale() && time.Since(m.startTime) >= 340*time.Millisecond {
-			m.longFired = true
-			in.PrimaryReleased = true
-			in.Viewer.PrimaryDown = false
-			in.SecondaryPressed = true
-			in.Viewer.SecondaryDown = true
-		} else if m.mode == touchModeSel && !m.longFired {
+		switch m.singlePhase {
+		case singlePending:
+			if dist >= 10*sc {
+				m.singlePhase = singlePan
+				m.panVelX = float64(m.lastX - prevX)
+				m.panVelY = float64(m.lastY - prevY)
+				in.Viewer.MiddleDown = true
+			} else if time.Since(m.startTime) >= 280*time.Millisecond {
+				m.singlePhase = singleSelect
+				m.longFired = true
+				m.setCursor(in, m.startX, m.startY)
+				in.PrimaryPressed = true
+				in.Viewer.PrimaryDown = true
+			}
+		case singlePan:
+			dx, dy := float64(m.lastX-prevX), float64(m.lastY-prevY)
+			m.panVelX = m.panVelX*0.55 + dx*0.45
+			m.panVelY = m.panVelY*0.55 + dy*0.45
+			in.Viewer.MiddleDown = true
+		case singleSelect:
 			in.Viewer.PrimaryDown = true
-		} else {
-			in.Viewer.SecondaryDown = true
 		}
 	}
 }
@@ -725,6 +777,12 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 			drawBevelPlate(screen, btn.rect, fill, hi, lo)
 		}
 		drawGlyph(screen, btn.id, btn.rect, paused, mobileTouch.mode, mobileTouch.panelOpen)
+	}
+
+	// Визуальный отклик при активации выделения рамкой (после удержания пальца)
+	if inMission && mobileTouch.hasActive && mobileTouch.singlePhase == singleSelect {
+		r := float32(14 * mobileTouch.uiScale())
+		vector.StrokeCircle(screen, float32(mobileTouch.startX), float32(mobileTouch.startY), r, 2.2, allodsAmberHi, true)
 	}
 }
 
