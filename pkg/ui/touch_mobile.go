@@ -840,7 +840,9 @@ func (a *App) shopMobileInspectFirst(view ShopScreenView, c ShopControl) bool {
 
 func (a *App) shopMobileInspectFirstCore(view ShopScreenView, c ShopControl) bool {
 	switch c.Kind {
-	case ShopControlShelfCell, ShopControlTableCell, ShopControlPackCell, ShopControlDoll:
+	// Осмотр по первому тапу только для полок магазина и стола сделок,
+	// чтобы не мешать мгновенному надеванию/снятию вещей на кукле (Doll) и в рюкзаке (Pack) в таверне и сети!
+	case ShopControlShelfCell, ShopControlTableCell:
 		key := ShopControl{Kind: c.Kind, Index: c.Index}
 		base := shopDragGridBase(view, c)
 		if a.shopMobileInspectedValid && a.shopMobileInspected == key && a.shopMobileInspectedBase == base {

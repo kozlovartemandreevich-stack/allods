@@ -118,8 +118,14 @@ func TestShopMobileInspectFirstTapThenBuy(t *testing.T) {
 	if a.shopMobileInspectFirstCore(view, item1) {
 		t.Fatalf("second tap on same shelf item should buy/move")
 	}
-	// Обычные кнопки магазина всегда срабатывают с первого тапа
+	// Обычные кнопки магазина, кукла героя (снятие) и рюкзак (надевание) срабатывают с первого тапа
 	if a.shopMobileInspectFirstCore(view, btn) {
 		t.Fatalf("shop button should trigger on first tap")
+	}
+	if a.shopMobileInspectFirstCore(view, ShopControl{Kind: ShopControlDoll, Index: 1}) {
+		t.Fatalf("doll unequip should trigger on first tap")
+	}
+	if a.shopMobileInspectFirstCore(view, ShopControl{Kind: ShopControlPackCell, Index: 0}) {
+		t.Fatalf("pack equip/click should trigger on first tap")
 	}
 }
