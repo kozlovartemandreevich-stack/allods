@@ -15,10 +15,6 @@ func enhanceUnitSpriteHD(img *image.RGBA, isUnit, isMage bool) {
 		return
 	}
 
-	if isMage {
-		recolorUnitMageSilverHair(img)
-	}
-
 	src := make([]byte, len(img.Pix))
 	copy(src, img.Pix)
 	stride := img.Stride
