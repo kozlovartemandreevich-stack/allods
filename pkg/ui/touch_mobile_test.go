@@ -3,7 +3,21 @@ package ui
 import (
 	"image"
 	"testing"
+
+	"github.com/hajimehoshi/ebiten/v2"
+
+	"againrom/pkg/render/catmullrom"
 )
+
+func TestSmoothXBRShaderCompiles(t *testing.T) {
+	sh, err := ebiten.NewShader([]byte(catmullrom.SmoothXBRShader))
+	if err != nil {
+		t.Fatalf("SmoothXBRShader failed to compile: %v", err)
+	}
+	if sh == nil {
+		t.Fatalf("SmoothXBRShader returned nil shader")
+	}
+}
 
 func TestMobileResetAndButtonLayout(t *testing.T) {
 	mobileTouch = mobileTouchState{

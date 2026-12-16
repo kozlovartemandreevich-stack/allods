@@ -90,7 +90,15 @@ var (
 func catmullRomProgram() *ebiten.Shader {
 	if !catmullRomShaderTried {
 		catmullRomShaderTried = true
-		catmullRomShader, catmullRomShaderErr = ebiten.NewShader([]byte(catmullrom.Shader))
+		src := catmullrom.Shader
+		if isMobileOS() {
+			src = catmullrom.SmoothXBRShader
+		}
+		catmullRomShader, catmullRomShaderErr = ebiten.NewShader([]byte(src))
+		if catmullRomShaderErr != nil && isMobileOS() {
+			// Безопасный откат на стандартный Catmull-Rom, если драйвер не принял xBR
+			catmullRomShader, catmullRomShaderErr = ebiten.NewShader([]byte(catmullrom.Shader))
+		}
 	}
 	return catmullRomShader
 }

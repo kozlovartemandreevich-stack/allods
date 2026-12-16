@@ -41,7 +41,15 @@ type mobileTouchState struct {
 	twoFinger     bool
 	twoStartX     int
 	twoStartY     int
+	twoPrevX      int
+	twoPrevY      int
+	twoPrevDist   float64
 	twoDragging   bool
+	panVelX       float64
+	panVelY       float64
+	panCoastX     float64
+	panCoastY     float64
+	panCoasting   bool
 	pendingEsc    bool
 	pendingPause  bool
 	pendingInv    bool
@@ -60,6 +68,9 @@ func ResetMobileTouch() {
 	mobileTouch.longFired = false
 	mobileTouch.twoFinger = false
 	mobileTouch.twoDragging = false
+	mobileTouch.panCoasting = false
+	mobileTouch.panVelX = 0
+	mobileTouch.panVelY = 0
 	mobileTouch.pendingLMBRel = false
 	mobileTouch.pendingRMBRel = false
 }
@@ -255,21 +266,49 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		}
 	}
 
-	// Жест двумя пальцами на миссии: сдвиг > 10px = камера, короткий тап = ПКМ
+	// Жест двумя пальцами на миссии:
+	// - разведение/сведение пальцев -> плавный Pinch-to-Zoom (WheelY)
+	// - сдвиг > 10pt -> плавное перетаскивание камеры с инерцией (MiddleDown)
+	// - короткий тап без сдвига -> ПКМ (идти / атаковать)
 	if m.inMission && len(active) >= 2 {
+		m.panCoasting = false
 		x0, y0 := ebiten.TouchPosition(active[0])
 		x1, y1 := ebiten.TouchPosition(active[1])
 		cx, cy := (x0+x1)/2, (y0+y1)/2
+		dist := math.Hypot(float64(x1-x0), float64(y1-y0))
 		if !m.twoFinger {
 			m.twoFinger = true
 			m.twoDragging = false
 			m.twoStartX, m.twoStartY = cx, cy
+			m.twoPrevX, m.twoPrevY = cx, cy
+			m.twoPrevDist = dist
+			m.panVelX, m.panVelY = 0, 0
 			m.hasActive = false
 			m.setCursor(in, cx, cy)
 			return
 		}
+		sc := m.uiScale()
+		// Pinch-to-Zoom
+		dd := dist - m.twoPrevDist
+		if math.Abs(dd) >= 18*sc {
+			step := dd / (36 * sc)
+			if step > 1.5 {
+				step = 1.5
+			} else if step < -1.5 {
+				step = -1.5
+			}
+			in.WheelY = step
+			in.Viewer.WheelY = step
+			m.twoPrevDist = dist
+			m.twoDragging = true
+		}
+		// Сглаженная скорость для инерции камеры
+		dx, dy := float64(cx-m.twoPrevX), float64(cy-m.twoPrevY)
+		m.panVelX = m.panVelX*0.55 + dx*0.45
+		m.panVelY = m.panVelY*0.55 + dy*0.45
+		m.twoPrevX, m.twoPrevY = cx, cy
 		m.setCursor(in, cx, cy)
-		if math.Hypot(float64(cx-m.twoStartX), float64(cy-m.twoStartY)) > 10*m.uiScale() {
+		if math.Hypot(float64(cx-m.twoStartX), float64(cy-m.twoStartY)) > 10*sc {
 			m.twoDragging = true
 		}
 		if m.twoDragging {
@@ -286,8 +325,34 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			in.SecondaryPressed = true
 			in.Viewer.SecondaryDown = true
 			m.pendingRMBRel = true
+		} else if math.Hypot(m.panVelX, m.panVelY) > 1.5 {
+			// Запускаем плавное докатывание камеры по инерции
+			m.panCoasting = true
+			m.panCoastX = float64(m.lastX)
+			m.panCoastY = float64(m.lastY)
 		}
 		return
+	}
+
+	// Плавная инерция камеры после отпускания 2 пальцев (если новых касаний нет)
+	if m.panCoasting {
+		if len(active) > 0 || len(justPressed) > 0 {
+			m.panCoasting = false
+			m.panVelX, m.panVelY = 0, 0
+		} else {
+			m.panVelX *= 0.86
+			m.panVelY *= 0.86
+			if math.Hypot(m.panVelX, m.panVelY) < 0.45 {
+				m.panCoasting = false
+				m.panVelX, m.panVelY = 0, 0
+			} else {
+				m.panCoastX += m.panVelX
+				m.panCoastY += m.panVelY
+				m.setCursor(in, int(math.Round(m.panCoastX)), int(math.Round(m.panCoastY)))
+				in.Viewer.MiddleDown = true
+				return
+			}
+		}
 	}
 
 	// Начало касания одним пальцем

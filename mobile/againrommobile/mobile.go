@@ -126,6 +126,8 @@ func (s *mobileShell) tryLoad() {
 
 	game.SetSoundOptions(game.SoundOptions{Enabled: true, Volume: 100})
 	ebiten.SetCursorMode(ebiten.CursorModeHidden)
+	// Мягкое ядро Mitchell-Netravali (в связке с xBR-шейдером на Metal GPU)
+	ui.SetWindowKernel(true)
 	front, err := game.NewFrontEnd(assetsDir)
 	if err != nil {
 		s.mu.Lock()
@@ -137,6 +139,8 @@ func (s *mobileShell) tryLoad() {
 	}
 	// Отключаем диагностические крестики разработчика (Objects/Units/Statics)
 	front.Markers = game.Markers{}
+	// Плавная регенерация полосок здоровья/маны
+	front.SetSmoothRegen(true)
 
 	app := front.App("Allods II (AgainROM)")
 	front.ConfigureSaveSeams(app, game.SaveStore{Dir: savesDir}, game.OriginalStore{Dir: assetsDir}, nil)
