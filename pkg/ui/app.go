@@ -812,7 +812,12 @@ type App struct {
 	// shopPressDouble is whether the shop's held press was the second press
 	// of a double click; its tap release reads it.
 	shopPressDouble bool
-	shopDragOrigin  ShopControl
+	// На iOS/Android первый тап по ячейке магазина/рюкзака/куклы показывает характеристики
+	// предмета (подсказка остаётся на экране), а повторный тап по тому же предмету покупает/переносит его.
+	shopMobileInspected      ShopControl
+	shopMobileInspectedBase  int
+	shopMobileInspectedValid bool
+	shopDragOrigin           ShopControl
 	// shopDragOriginBase is the shelf/pack list base at the press. The
 	// visible-cell index may change under a held wheel gesture; retaining the
 	// base keeps the origin bound to that one absolute source record.
@@ -2963,10 +2968,13 @@ func (a *App) stepTownAt(in appInput, now time.Time) {
 						// Returning a held pack or worn item cancels the move.
 						// Shelf and trade-table tremors retain their click action.
 						if origin.Kind != ShopControlDoll && origin.Kind != ShopControlPackCell {
-							a.flow.clickShop(held)
-							a.syncViewerLayout()
+							if !a.shopMobileInspectFirst(shopView, held) {
+								a.flow.clickShop(held)
+								a.syncViewerLayout()
+							}
 						}
 					} else if dest, ok := shopGridControlAt(shopView, p); ok {
+						a.shopMobileInspectedValid = false
 						// A release naming no recognised surface at all
 						// (`ok` false) is `ITEM-DROP-008`'s counterpart for a
 						// town screen, DIV-088's own "no ground on a town
@@ -3003,11 +3011,14 @@ func (a *App) stepTownAt(in appInput, now time.Time) {
 				// tap-to-unequip, restated for the shop (spec bullet 2):
 				// ShopClick's own new ShopControlDoll arm, so this gesture
 				// and a genuine click share the one mutation door.
-				a.clickShop(origin)
-				a.syncViewerLayout()
+				if !a.shopMobileInspectFirst(shopView, origin) {
+					a.clickShop(origin)
+					a.syncViewerLayout()
+				}
 			case onFrame:
 				if c, hit := shopScreenControlAt(shopView, p); hit {
 					if c.Kind == ShopControlButton {
+						a.shopMobileInspectedValid = false
 						break
 					}
 					// THE MODIFIER IS FILLED IN HERE, ONE STATEMENT AFTER THE HIT TEST
@@ -3015,10 +3026,15 @@ func (a *App) stepTownAt(in appInput, now time.Time) {
 					// no notion of a held key; this is the one place a table or pack click
 					// learns whether it moves one unit or the whole stack.
 					c.Shift = in.ShiftHeld
+					if a.shopMobileInspectFirst(shopView, c) {
+						break
+					}
 					if !a.useShopTap(shopView, c, a.shopPressDouble) {
 						a.clickShop(c)
 					}
 					a.syncViewerLayout()
+				} else {
+					a.shopMobileInspectedValid = false
 				}
 			}
 		}

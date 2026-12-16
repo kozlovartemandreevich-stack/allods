@@ -710,3 +710,32 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 		drawGlyph(screen, btn.id, btn.rect, paused, mobileTouch.mode, mobileTouch.panelOpen)
 	}
 }
+
+// shopMobileInspectFirst на iOS/Android превращает первый тап по предмету в магазине
+// в осмотр характеристик (курсор остаётся на предмете, подсказка открыта), а второй тап
+// по тому же предмету — в перенос/покупку/снятие. Кнопки и стрелки срабатывают сразу.
+func (a *App) shopMobileInspectFirst(view ShopScreenView, c ShopControl) bool {
+	if !isMobileOS() {
+		return false
+	}
+	return a.shopMobileInspectFirstCore(view, c)
+}
+
+func (a *App) shopMobileInspectFirstCore(view ShopScreenView, c ShopControl) bool {
+	switch c.Kind {
+	case ShopControlShelfCell, ShopControlTableCell, ShopControlPackCell, ShopControlDoll:
+		key := ShopControl{Kind: c.Kind, Index: c.Index}
+		base := shopDragGridBase(view, c)
+		if a.shopMobileInspectedValid && a.shopMobileInspected == key && a.shopMobileInspectedBase == base {
+			a.shopMobileInspectedValid = false
+			return false
+		}
+		a.shopMobileInspected = key
+		a.shopMobileInspectedBase = base
+		a.shopMobileInspectedValid = true
+		return true
+	default:
+		a.shopMobileInspectedValid = false
+		return false
+	}
+}

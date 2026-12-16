@@ -89,3 +89,28 @@ func TestMobileSetCursorClampsOutOfZeroEdge(t *testing.T) {
 		t.Fatalf("cursor not clamped inside window: %d,%d", in.CursorX, in.CursorY)
 	}
 }
+
+func TestShopMobileInspectFirstTapThenBuy(t *testing.T) {
+	a := &App{}
+	view := ShopScreenView{}
+	item0 := ShopControl{Kind: ShopControlShelfCell, Index: 0}
+	item1 := ShopControl{Kind: ShopControlShelfCell, Index: 1}
+	btn := ShopControl{Kind: ShopControlButton, Index: 0}
+
+	// Первый тап по предмету 0 — только осмотр (не покупать)
+	if !a.shopMobileInspectFirstCore(view, item0) {
+		t.Fatalf("first tap on shelf item should inspect, not buy")
+	}
+	// Тап по другому предмету 1 — снова осмотр нового предмета
+	if !a.shopMobileInspectFirstCore(view, item1) {
+		t.Fatalf("first tap on another shelf item should inspect, not buy")
+	}
+	// Повторный тап по предмету 1 — покупка/перенос
+	if a.shopMobileInspectFirstCore(view, item1) {
+		t.Fatalf("second tap on same shelf item should buy/move")
+	}
+	// Обычные кнопки магазина всегда срабатывают с первого тапа
+	if a.shopMobileInspectFirstCore(view, btn) {
+		t.Fatalf("shop button should trigger on first tap")
+	}
+}
