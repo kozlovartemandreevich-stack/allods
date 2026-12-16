@@ -78,8 +78,9 @@ func ResetMobileTouch() {
 var mobileTouch mobileTouchState
 
 type touchButton struct {
-	id   string
-	rect image.Rectangle
+	id    string
+	rect  image.Rectangle
+	round bool
 }
 
 func isMobileOS() bool {
@@ -100,7 +101,8 @@ func (m *mobileTouchState) uiScale() float64 {
 	return s
 }
 
-// buttons располагает компактную резную панель в левом верхнем углу с учётом Retina-масштаба.
+// buttons располагает компактную резную панель в левом верхнем углу
+// и отдельную круглую кнопку активной паузы в левом нижнем углу (всегда под большой палец).
 func (m *mobileTouchState) buttons() []touchButton {
 	if m.winW <= 0 || m.winH <= 0 {
 		return nil
@@ -120,14 +122,23 @@ func (m *mobileTouchState) buttons() []touchButton {
 		}
 	}
 
+	// Круглая кнопка активной паузы в левом нижнем углу — доступна всегда на миссии
+	// (даже если верхняя панель свёрнута), с безопасным отступом от Home Bar iPadOS.
+	pauseSz := int(math.Round(56 * sc))
+	px := int(math.Round(20 * sc))
+	py := m.winH - pauseSz - int(math.Round(24 * sc))
+	if py < padY+sz+gap {
+		py = padY + sz + gap
+	}
 	btns := []touchButton{
+		{id: "pause", rect: image.Rect(px, py, px+pauseSz, py+pauseSz), round: true},
 		{id: "toggle", rect: image.Rect(x, y, x+tw, y+sz)},
 	}
 	if !m.panelOpen {
 		return btns
 	}
 	x += tw + gap
-	for _, id := range []string{"pause", "mode", "all", "inv", "magic", "menu"} {
+	for _, id := range []string{"mode", "all", "inv", "magic", "menu"} {
 		btns = append(btns, touchButton{
 			id:   id,
 			rect: image.Rect(x, y, x+sz, y+sz),
@@ -140,6 +151,16 @@ func (m *mobileTouchState) buttons() []touchButton {
 func (m *mobileTouchState) hitButton(x, y int) (string, bool) {
 	pt := image.Pt(x, y)
 	for _, b := range m.buttons() {
+		if b.round {
+			cx := float64(b.rect.Min.X+b.rect.Max.X) * 0.5
+			cy := float64(b.rect.Min.Y+b.rect.Max.Y) * 0.5
+			r := float64(b.rect.Dx())*0.5 + 4
+			dx, dy := float64(x)-cx, float64(y)-cy
+			if dx*dx+dy*dy <= r*r {
+				return b.id, true
+			}
+			continue
+		}
 		if pt.In(b.rect) {
 			return b.id, true
 		}
@@ -610,6 +631,34 @@ func drawGlyph(screen *ebiten.Image, id string, r image.Rectangle, paused bool, 
 	}
 }
 
+func drawRoundMedallion(screen *ebiten.Image, r image.Rectangle, fill, hi, lo color.RGBA, glowing bool) {
+	cx := float32(r.Min.X+r.Max.X) * 0.5
+	cy := float32(r.Min.Y+r.Max.Y) * 0.5
+	rad := float32(r.Dx()) * 0.5
+	s := rad / 28.0
+	if s < 1 {
+		s = 1
+	}
+
+	// Внешняя тень медальона
+	vector.DrawFilledCircle(screen, cx+2*s, cy+2.5*s, rad+1.5*s, allodsShadow, true)
+	// Мягкое янтарное свечение при включённой активной паузе
+	if glowing {
+		vector.StrokeCircle(screen, cx, cy, rad+2.5*s, 3.0*s, color.RGBA{R: 255, G: 210, B: 96, A: 140}, true)
+	}
+	// Внешний кованый бронзовый обод
+	vector.DrawFilledCircle(screen, cx, cy, rad, allodsInnerDark, true)
+	vector.StrokeCircle(screen, cx, cy, rad-1*s, 2.2*s, hi, true)
+	// Внутренний углублённый диск
+	vector.DrawFilledCircle(screen, cx, cy, rad-3.5*s, fill, true)
+	vector.StrokeCircle(screen, cx, cy, rad-4.2*s, 1.2*s, lo, true)
+	// 4 кованые золотые заклёпки по сторонам света
+	rivetR := rad - 2.2*s
+	for _, d := range [][2]float32{{0, -rivetR}, {0, rivetR}, {-rivetR, 0}, {rivetR, 0}} {
+		vector.DrawFilledCircle(screen, cx+d[0], cy+d[1], 1.5*s, hi, true)
+	}
+}
+
 // drawMobileTouchOverlay рисует аутентичную кованую бронзово-золотую панель в стиле «Аллодов II».
 func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 	if !isMobileOS() || screen == nil {
@@ -625,13 +674,24 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 		return
 	}
 
-	// Общая резная каменная/бронзовая плашка-подложка под всей панелью
-	bar := btns[0].rect
-	for _, btn := range btns[1:] {
-		bar = bar.Union(btn.rect)
+	// Общая резная каменная/бронзовая плашка-подложка только под верхней панелью (без круглых кнопок)
+	var bar image.Rectangle
+	hasBar := false
+	for _, btn := range btns {
+		if btn.round {
+			continue
+		}
+		if !hasBar {
+			bar = btn.rect
+			hasBar = true
+		} else {
+			bar = bar.Union(btn.rect)
+		}
 	}
-	frameRect := image.Rect(bar.Min.X-5, bar.Min.Y-5, bar.Max.X+5, bar.Max.Y+5)
-	drawBevelPlate(screen, frameRect, allodsInnerDark, allodsBronze, allodsShadow)
+	if hasBar {
+		frameRect := image.Rect(bar.Min.X-5, bar.Min.Y-5, bar.Max.X+5, bar.Max.Y+5)
+		drawBevelPlate(screen, frameRect, allodsInnerDark, allodsBronze, allodsShadow)
+	}
 
 	for _, btn := range btns {
 		fill, hi, lo := allodsObsidian, allodsGoldHi, allodsGoldDim
@@ -642,7 +702,11 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 		} else if btn.id == "mode" && mobileTouch.mode == touchModeCam {
 			fill, hi, lo = allodsSapphBg, allodsSapphHi, allodsGoldDim
 		}
-		drawBevelPlate(screen, btn.rect, fill, hi, lo)
+		if btn.round {
+			drawRoundMedallion(screen, btn.rect, fill, hi, lo, btn.id == "pause" && paused)
+		} else {
+			drawBevelPlate(screen, btn.rect, fill, hi, lo)
+		}
 		drawGlyph(screen, btn.id, btn.rect, paused, mobileTouch.mode, mobileTouch.panelOpen)
 	}
 }

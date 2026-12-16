@@ -35,15 +35,38 @@ func TestMobileResetAndButtonLayout(t *testing.T) {
 		t.Fatalf("ResetMobileTouch did not clear gesture state: %+v", mobileTouch)
 	}
 
-	// На миссии должны быть 7 кнопок в левом верхнем углу (не пересекаться с правым HUD)
+	// На миссии должны быть 7 кнопок: круглая пауза слева снизу + 6 кнопок верхней панели
 	btns := mobileTouch.buttons()
 	if len(btns) != 7 {
 		t.Fatalf("expected 7 mission buttons, got %d", len(btns))
 	}
-	for _, b := range btns {
+	var pauseBtn *touchButton
+	for i := range btns {
+		b := btns[i]
 		if b.rect.Max.X >= mobileTouch.winW-180 {
 			t.Fatalf("button %s overlaps right HUD: %v", b.id, b.rect)
 		}
+		if b.id == "pause" {
+			pauseBtn = &btns[i]
+		}
+	}
+	if pauseBtn == nil || !pauseBtn.round {
+		t.Fatalf("expected round pause button, got %+v", pauseBtn)
+	}
+	if pauseBtn.rect.Min.Y < mobileTouch.winH/2 || pauseBtn.rect.Max.X > mobileTouch.winW/3 {
+		t.Fatalf("pause button should be in bottom-left corner, got %v", pauseBtn.rect)
+	}
+	// Круглая пауза остаётся видимой даже при свёрнутой верхней панели
+	mobileTouch.panelOpen = false
+	collapsed := mobileTouch.buttons()
+	if len(collapsed) != 2 || collapsed[0].id != "pause" || !collapsed[0].round {
+		t.Fatalf("expected round pause + toggle when collapsed, got %+v", collapsed)
+	}
+	// Проверка кругового hitButton по центру паузы
+	cx := (pauseBtn.rect.Min.X + pauseBtn.rect.Max.X) / 2
+	cy := (pauseBtn.rect.Min.Y + pauseBtn.rect.Max.Y) / 2
+	if id, ok := mobileTouch.hitButton(cx, cy); !ok || id != "pause" {
+		t.Fatalf("hitButton at pause center (%d,%d) = (%q,%v), want pause", cx, cy, id, ok)
 	}
 
 	// Вне миссии (главное меню / город) остаётся только 1 кнопка «Меню»
