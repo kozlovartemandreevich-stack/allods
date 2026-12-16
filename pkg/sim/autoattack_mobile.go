@@ -27,6 +27,12 @@ func (w *World) stepAutoAttackVisible() {
 		if e.HasTarget || (e.HasAttackTarget && !e.PursuitIdle) {
 			continue
 		}
+		// Автокаст заклинаний всегда имеет приоритет над автоатакой оружием:
+		// если у мага выбрано автозаклинание (AutoSpell), идёт каст или восстановление после каста
+		// (CastWait / AdmittedBookSpell), либо это маг без дальнобойного посоха — не перебиваем каст!
+		if e.AutoSpell != 0 || e.CastWait > 0 || e.AdmittedBookSpell != 0 || w.shortRangeMage(i) {
+			continue
+		}
 		if e.PendingOrder.Kind != PendingNone || w.castHolds(i, waitCastAction) || w.stoneCursed(i) {
 			continue
 		}
