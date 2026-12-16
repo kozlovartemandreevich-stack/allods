@@ -35,12 +35,12 @@ func TestMobileResetAndButtonLayout(t *testing.T) {
 		t.Fatalf("ResetMobileTouch did not clear gesture state: %+v", mobileTouch)
 	}
 
-	// На миссии должны быть 8 кнопок: круглая пауза слева снизу + 7 кнопок верхней панели (включая автоатаку)
+	// На миссии должны быть 8 кнопок: 2 круглых медальона слева снизу (пауза + автоатака) + 6 кнопок верхней панели
 	btns := mobileTouch.buttons()
 	if len(btns) != 8 {
 		t.Fatalf("expected 8 mission buttons, got %d", len(btns))
 	}
-	var pauseBtn *touchButton
+	var pauseBtn, autoBtn *touchButton
 	for i := range btns {
 		b := btns[i]
 		if b.rect.Max.X >= mobileTouch.winW-180 {
@@ -49,18 +49,27 @@ func TestMobileResetAndButtonLayout(t *testing.T) {
 		if b.id == "pause" {
 			pauseBtn = &btns[i]
 		}
+		if b.id == "auto" {
+			autoBtn = &btns[i]
+		}
 	}
 	if pauseBtn == nil || !pauseBtn.round {
 		t.Fatalf("expected round pause button, got %+v", pauseBtn)
 	}
+	if autoBtn == nil || !autoBtn.round {
+		t.Fatalf("expected round auto-attack button, got %+v", autoBtn)
+	}
 	if pauseBtn.rect.Min.Y < mobileTouch.winH/2 || pauseBtn.rect.Max.X > mobileTouch.winW/3 {
 		t.Fatalf("pause button should be in bottom-left corner, got %v", pauseBtn.rect)
 	}
-	// Круглая пауза остаётся видимой даже при свёрнутой верхней панели
+	if autoBtn.rect.Min.Y != pauseBtn.rect.Min.Y || autoBtn.rect.Min.X <= pauseBtn.rect.Max.X {
+		t.Fatalf("auto button should sit right next to pause button, pause=%v auto=%v", pauseBtn.rect, autoBtn.rect)
+	}
+	// Круглые пауза и автоатака остаются видимыми даже при свёрнутой верхней панели
 	mobileTouch.panelOpen = false
 	collapsed := mobileTouch.buttons()
-	if len(collapsed) != 2 || collapsed[0].id != "pause" || !collapsed[0].round {
-		t.Fatalf("expected round pause + toggle when collapsed, got %+v", collapsed)
+	if len(collapsed) != 3 || collapsed[0].id != "pause" || collapsed[1].id != "auto" || !collapsed[1].round {
+		t.Fatalf("expected round pause + auto + toggle when collapsed, got %+v", collapsed)
 	}
 	// Проверка кругового hitButton по центру паузы
 	cx := (pauseBtn.rect.Min.X + pauseBtn.rect.Max.X) / 2

@@ -134,23 +134,26 @@ func (m *mobileTouchState) buttons() []touchButton {
 		}
 	}
 
-	// Круглая кнопка активной паузы в левом нижнем углу — доступна всегда на миссии
+	// Круглые кнопки активной паузы и автоатаки в левом нижнем углу — доступны всегда на миссии
 	// (даже если верхняя панель свёрнута), с безопасным отступом от Home Bar iPadOS.
 	pauseSz := int(math.Round(56 * sc))
+	medGap := int(math.Round(12 * sc))
 	px := int(math.Round(20 * sc))
 	py := m.winH - pauseSz - int(math.Round(24 * sc))
 	if py < padY+sz+gap {
 		py = padY + sz + gap
 	}
+	ax := px + pauseSz + medGap
 	btns := []touchButton{
 		{id: "pause", rect: image.Rect(px, py, px+pauseSz, py+pauseSz), round: true},
+		{id: "auto", rect: image.Rect(ax, py, ax+pauseSz, py+pauseSz), round: true},
 		{id: "toggle", rect: image.Rect(x, y, x+tw, y+sz)},
 	}
 	if !m.panelOpen {
 		return btns
 	}
 	x += tw + gap
-	for _, id := range []string{"mode", "auto", "all", "inv", "magic", "menu"} {
+	for _, id := range []string{"mode", "all", "inv", "magic", "menu"} {
 		btns = append(btns, touchButton{
 			id:   id,
 			rect: image.Rect(x, y, x+sz, y+sz),
@@ -772,7 +775,8 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 			fill, hi, lo = allodsSapphBg, allodsSapphHi, allodsGoldDim
 		}
 		if btn.round {
-			drawRoundMedallion(screen, btn.rect, fill, hi, lo, btn.id == "pause" && paused)
+			glow := (btn.id == "pause" && paused) || (btn.id == "auto" && sim.AutoAttackVisible())
+			drawRoundMedallion(screen, btn.rect, fill, hi, lo, glow)
 		} else {
 			drawBevelPlate(screen, btn.rect, fill, hi, lo)
 		}
