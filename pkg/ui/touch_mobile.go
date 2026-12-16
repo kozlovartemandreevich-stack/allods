@@ -40,9 +40,10 @@ type mobileTouchState struct {
 	panelOpen     bool
 	initialized   bool
 	inMission     bool
-	activeID      ebiten.TouchID
-	hasActive     bool
-	activeOnHUD   bool
+	activeID          ebiten.TouchID
+	hasActive         bool
+	activeOnHUD       bool
+	activeOnSpellbook bool
 	startX        int
 	startY        int
 	lastX         int
@@ -76,6 +77,7 @@ type mobileTouchState struct {
 func ResetMobileTouch() {
 	mobileTouch.hasActive = false
 	mobileTouch.activeOnHUD = false
+	mobileTouch.activeOnSpellbook = false
 	mobileTouch.singlePhase = singlePending
 	mobileTouch.longFired = false
 	mobileTouch.twoFinger = false
@@ -210,7 +212,7 @@ func (m *mobileTouchState) setCursor(in *appInput, x, y int) {
 
 // applyMobileTouch дополняет appInput событиями касаний на Android/iOS.
 // На ПК ничего не меняет.
-func applyMobileTouch(in *appInput, winW, winH int) {
+func applyMobileTouch(in *appInput, winW, winH int, onSpellbook func(x, y int) bool) {
 	if !isMobileOS() {
 		return
 	}
@@ -397,6 +399,7 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 	if !m.hasActive && len(justPressed) >= 1 {
 		id := justPressed[0]
 		tx, ty := ebiten.TouchPosition(id)
+		onBook := m.inMission && onSpellbook != nil && onSpellbook(tx, ty)
 		onHUD := !m.inMission || m.isRightHUD(tx)
 		m.setCursor(in, tx, ty)
 
@@ -407,11 +410,23 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			m.activeID = id
 			m.hasActive = true
 			m.activeOnHUD = onHUD
+			m.activeOnSpellbook = onBook
 			m.singlePhase = singlePending
 			m.startX, m.startY = tx, ty
 			m.startTime = time.Now()
 			m.longFired = false
 			m.panVelX, m.panVelY = 0, 0
+		}
+
+		// Книга заклинаний: короткий тап = выбрать заклинание (ЛКМ),
+		// долгое удержание (>= 320мс) = включить/выключить автокаст (ПКМ, появляется золотая рамка).
+		if onBook {
+			if instantRelease {
+				in.PrimaryPressed = true
+				in.Viewer.PrimaryDown = true
+				m.pendingLMBRel = true
+			}
+			return
 		}
 
 		if onHUD {
@@ -452,12 +467,23 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 		// если activeID пропал из active даже без IsTouchJustReleased — принудительно отпускаем!
 		if inpututil.IsTouchJustReleased(m.activeID) || !slices.Contains(active, m.activeID) {
 			wasHUD := m.activeOnHUD
+			wasBook := m.activeOnSpellbook
+			wasLong := m.longFired
 			phase := m.singlePhase
 			m.hasActive = false
 			m.activeOnHUD = false
+			m.activeOnSpellbook = false
 			m.singlePhase = singlePending
 			m.setCursor(in, m.lastX, m.lastY)
-			if wasHUD {
+			if wasBook {
+				if !wasLong {
+					// Короткий тап по заклинанию -> выбрать для ручного каста (ЛКМ)
+					m.setCursor(in, m.startX, m.startY)
+					in.PrimaryPressed = true
+					in.Viewer.PrimaryDown = true
+					m.pendingLMBRel = true
+				}
+			} else if wasHUD {
 				in.PrimaryReleased = true
 				in.Viewer.PrimaryDown = false
 			} else if m.mode == touchModeCam || phase == singlePan {
@@ -489,6 +515,18 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 			m.setCursor(in, tx, ty)
 		}
 
+		if m.activeOnSpellbook {
+			// Долгое нажатие на заклинание (>= 320мс без сильного сдвига) -> ПКМ (вкл/выкл автокаст)
+			dist := math.Hypot(float64(m.lastX-m.startX), float64(m.lastY-m.startY))
+			if !m.longFired && dist < 18*m.uiScale() && time.Since(m.startTime) >= 320*time.Millisecond {
+				m.longFired = true
+				m.setCursor(in, m.startX, m.startY)
+				in.SecondaryPressed = true
+				in.Viewer.SecondaryDown = true
+				m.pendingRMBRel = true
+			}
+			return
+		}
 		if m.activeOnHUD {
 			in.Viewer.PrimaryDown = true
 			return
@@ -783,8 +821,8 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 		drawGlyph(screen, btn.id, btn.rect, paused, mobileTouch.mode, mobileTouch.panelOpen)
 	}
 
-	// Визуальный отклик при активации выделения рамкой (после удержания пальца)
-	if inMission && mobileTouch.hasActive && mobileTouch.singlePhase == singleSelect {
+	// Визуальный отклик при активации выделения рамкой или зажатии заклинания на автокаст
+	if inMission && mobileTouch.hasActive && (mobileTouch.singlePhase == singleSelect || mobileTouch.activeOnSpellbook) {
 		r := float32(14 * mobileTouch.uiScale())
 		vector.StrokeCircle(screen, float32(mobileTouch.startX), float32(mobileTouch.startY), r, 2.2, allodsAmberHi, true)
 	}

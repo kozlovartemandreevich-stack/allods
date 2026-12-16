@@ -1130,7 +1130,11 @@ func (a *App) Layout(outsideWidth, outsideHeight int) (int, int) {
 // nothing the front-end decides is out of a test's reach.
 func (a *App) Update() error {
 	in := readAppInput(a.activeMissionKeys(), a.activePlayerKeys())
-	applyMobileTouch(&in, a.winW, a.winH)
+	var onSpellbook func(x, y int) bool
+	if a.flow.viewer != nil && a.flow.mapShowing() {
+		onSpellbook = a.flow.viewer.spellbookCaptures
+	}
+	applyMobileTouch(&in, a.winW, a.winH, onSpellbook)
 	exit := a.step(in, time.Now())
 	a.applyPointerMode(false)
 	if exit {

@@ -84,6 +84,41 @@ func drawAutocastBorder(dst *image.RGBA, box image.Rectangle, phase int, c color
 	if dst == nil || box.Dx() < 2 || box.Dy() < 2 {
 		return
 	}
+	if isMobileOS() {
+		// На iOS/Android рисуем чёткую, хорошо заметную золотую двойную рамку вокруг
+		// активного автокаст-заклинания (с мягким переливом по углам), чтобы статус был виден сразу.
+		outer := color.RGBA{R: 255, G: 210, B: 64, A: 255}
+		inner := color.RGBA{R: 255, G: 244, B: 170, A: 255}
+		if (phase/6)%2 == 1 {
+			outer = color.RGBA{R: 255, G: 232, B: 108, A: 255}
+		}
+		b := dst.Bounds()
+		for x := box.Min.X; x < box.Max.X; x++ {
+			for _, y := range []int{box.Min.Y, box.Max.Y - 1} {
+				if image.Pt(x, y).In(b) {
+					dst.SetRGBA(x, y, outer)
+				}
+			}
+			for _, y := range []int{box.Min.Y + 1, box.Max.Y - 2} {
+				if image.Pt(x, y).In(b) {
+					dst.SetRGBA(x, y, inner)
+				}
+			}
+		}
+		for y := box.Min.Y; y < box.Max.Y; y++ {
+			for _, x := range []int{box.Min.X, box.Max.X - 1} {
+				if image.Pt(x, y).In(b) {
+					dst.SetRGBA(x, y, outer)
+				}
+			}
+			for _, x := range []int{box.Min.X + 1, box.Max.X - 2} {
+				if image.Pt(x, y).In(b) {
+					dst.SetRGBA(x, y, inner)
+				}
+			}
+		}
+		return
+	}
 	period := autocastDashOn + autocastDashOff
 	w, h := box.Dx(), box.Dy()
 	perimeter := 2*w + 2*h - 4
