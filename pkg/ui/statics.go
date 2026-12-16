@@ -416,7 +416,11 @@ func (v *Viewer) stoneImage(f *terrain.StaticFrame, rows ...int) *ebiten.Image {
 	if img, ok := v.stoneImages[key]; ok {
 		return img
 	}
-	img := ebiten.NewImageFromImage(v.spritePixels(f, rows...))
+	pix := v.spritePixels(f, rows...)
+	if isMobileOS() && f != nil && f.IsUnit {
+		enhanceUnitSpriteHD(pix, f.IsUnit, f.IsMage)
+	}
+	img := ebiten.NewImageFromImage(pix)
 	if v.stoneImages == nil {
 		v.stoneImages = make(map[spriteTextureKey]*ebiten.Image)
 	}
@@ -477,7 +481,11 @@ func (v *Viewer) staticImage(f *terrain.StaticFrame, rows ...int) *ebiten.Image 
 	if img, ok := v.staticImages[key]; ok {
 		return img
 	}
-	img := ebiten.NewImageFromImage(v.spritePixels(f, rows...))
+	pix := v.spritePixels(f, rows...)
+	if isMobileOS() && f != nil && f.IsUnit {
+		enhanceUnitSpriteHD(pix, f.IsUnit, f.IsMage)
+	}
+	img := ebiten.NewImageFromImage(pix)
 	if v.staticImages == nil {
 		v.staticImages = make(map[spriteTextureKey]*ebiten.Image)
 	}

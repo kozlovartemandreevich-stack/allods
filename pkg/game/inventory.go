@@ -240,6 +240,9 @@ func composeFigure(src entrySource, opt figureOptions) (ui.InventorySubject, []s
 	var unread []string
 
 	if base := figureRGBA(&sheets, basePath); base != nil {
+		if HDCharacters() && figureDir.Mage() {
+			recolorMageBaseSilverHair(base)
+		}
 		subject.Figure = base
 		subject.SlotMask = newFigureSlotMask(base.Bounds())
 		hoverCoverage = newFigureSlotCoverage(base.Bounds())
@@ -351,6 +354,9 @@ func composeFigure(src entrySource, opt figureOptions) (ui.InventorySubject, []s
 	}
 
 	subject.HoverSlotMask = hoverCoverage.hoverMask(subject.SlotMask)
+	if HDCharacters() {
+		enhanceCharacterFigureHD(subject.Figure)
+	}
 	if opt.Background {
 		subject.Figure = addFigureBackground(src, subject.Figure, opt.Fig)
 	}

@@ -44,6 +44,9 @@ type StaticFrame struct {
 	Palette  [256]color.RGBA
 	// Grayscale selects mode 5 from the source palette, without channel tint.
 	Grayscale bool
+	// IsUnit и IsMage — метаданные для мобильной HD-детализации фигурок и седых волос мага.
+	IsUnit bool
+	IsMage bool
 }
 
 // StaticClass is one object class as this layer draws it: the canvas geometry

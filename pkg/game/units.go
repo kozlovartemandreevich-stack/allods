@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"strings"
 
 	"againrom/pkg/data"
 	"againrom/pkg/formats/pal"
@@ -111,6 +112,26 @@ func unitSet(src terrain.EntrySource, classes *data.UnitClasses) *terrain.UnitSe
 	for _, c := range classes.All() {
 		frames := sheets.frames(c.SpritePath())
 		boundary := sheets.boundaryFrames(frames, c.SpritePath(), c.OverlayPath())
+		tiers := classTiers(&sheets, recoloured, c)
+		isMageUnit := strings.Contains(strings.ToLower(c.SpritePath()), "mage")
+		for _, f := range frames {
+			if f != nil {
+				f.IsUnit = true
+				if isMageUnit {
+					f.IsMage = true
+				}
+			}
+		}
+		for _, tier := range tiers {
+			for _, f := range tier {
+				if f != nil {
+					f.IsUnit = true
+					if isMageUnit {
+						f.IsMage = true
+					}
+				}
+			}
+		}
 		// The canvas is carried across whatever it holds: StaticAnchor is
 		// defined at either sign, and refusing a shape here would invent an
 		// exclusion the contract does not have.
@@ -143,7 +164,7 @@ func unitSet(src terrain.EntrySource, classes *data.UnitClasses) *terrain.UnitSe
 			Portrait: c.InfoPicture,
 			// One entry per tier the class declares, in tier order, nil for one that
 			// could not be built. Empty for the 18 shipped classes that declare none.
-			Tiers: classTiers(&sheets, recoloured, c),
+			Tiers: tiers,
 			// Palette 0 is the shared-human owner-colour arm. This is
 			// carried separately from len(Tiers): a class declaring a tier
 			// whose file is absent also has no usable tier, but must not be
