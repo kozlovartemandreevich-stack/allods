@@ -12,6 +12,8 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/vector"
+
+	"againrom/pkg/sim"
 )
 
 type touchMode int
@@ -138,7 +140,7 @@ func (m *mobileTouchState) buttons() []touchButton {
 		return btns
 	}
 	x += tw + gap
-	for _, id := range []string{"mode", "all", "inv", "magic", "menu"} {
+	for _, id := range []string{"mode", "auto", "all", "inv", "magic", "menu"} {
 		btns = append(btns, touchButton{
 			id:   id,
 			rect: image.Rect(x, y, x+sz, y+sz),
@@ -272,6 +274,8 @@ func applyMobileTouch(in *appInput, winW, winH int) {
 				m.panelOpen = !m.panelOpen
 			case "mode":
 				m.mode = (m.mode + 1) % 3
+			case "auto":
+				sim.SetAutoAttackVisible(!sim.AutoAttackVisible())
 			case "pause":
 				m.pendingPause = true
 			case "all":
@@ -598,6 +602,17 @@ func drawGlyph(screen *ebiten.Image, id string, r image.Rectangle, paused bool, 
 			drawTriangle(screen, cx+11*s, cy, cx+6*s, cy-3.5*s, cx+6*s, cy+3.5*s, allodsSapphHi)
 		}
 
+	case "auto":
+		// Скрещённые мечи — индикатор автоатаки видимых врагов
+		blade := allodsGoldDim
+		if sim.AutoAttackVisible() {
+			blade = allodsRubyHi
+		}
+		vector.StrokeLine(screen, cx-8*s, cy+8*s, cx+8*s, cy-8*s, 2.6*s, blade, true)
+		vector.StrokeLine(screen, cx+8*s, cy+8*s, cx-8*s, cy-8*s, 2.6*s, blade, true)
+		vector.StrokeLine(screen, cx-6*s, cy+2*s, cx-2*s, cy+6*s, 2.0*s, ink, true)
+		vector.StrokeLine(screen, cx+6*s, cy+2*s, cx+2*s, cy+6*s, 2.0*s, ink, true)
+
 	case "all":
 		for _, dx := range []float32{-8, 0, 8} {
 			dy := float32(2)
@@ -697,6 +712,8 @@ func drawMobileTouchOverlay(screen *ebiten.Image, paused, inMission bool) {
 		fill, hi, lo := allodsObsidian, allodsGoldHi, allodsGoldDim
 		if btn.id == "pause" && paused {
 			fill, hi, lo = allodsAmberBg, allodsAmberHi, allodsBronze
+		} else if btn.id == "auto" && sim.AutoAttackVisible() {
+			fill, hi, lo = allodsRubyBg, allodsRubyHi, allodsBronze
 		} else if btn.id == "mode" && mobileTouch.mode == touchModeGo {
 			fill, hi, lo = allodsRubyBg, allodsRubyHi, allodsGoldDim
 		} else if btn.id == "mode" && mobileTouch.mode == touchModeCam {

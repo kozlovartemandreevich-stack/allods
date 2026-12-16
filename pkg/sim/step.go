@@ -862,6 +862,7 @@ func stepWorld(w *World, cmds []Command, tr *ScriptTrace, obs *castObs, withdraw
 	// script values are read after the phase because that is where they mean
 	// "what the script just did"; nothing later in a step moves any of them.
 	tickClocks[w.game.tickClock].midStep(w, tr, obs, withdrawals)
+	w.stepAutoAttackVisible()
 	if tr != nil {
 		tr.Won, tr.Lost, tr.Outcome = w.won, w.lost, w.outcome
 	}

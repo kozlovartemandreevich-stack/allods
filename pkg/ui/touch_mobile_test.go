@@ -35,10 +35,10 @@ func TestMobileResetAndButtonLayout(t *testing.T) {
 		t.Fatalf("ResetMobileTouch did not clear gesture state: %+v", mobileTouch)
 	}
 
-	// На миссии должны быть 7 кнопок: круглая пауза слева снизу + 6 кнопок верхней панели
+	// На миссии должны быть 8 кнопок: круглая пауза слева снизу + 7 кнопок верхней панели (включая автоатаку)
 	btns := mobileTouch.buttons()
-	if len(btns) != 7 {
-		t.Fatalf("expected 7 mission buttons, got %d", len(btns))
+	if len(btns) != 8 {
+		t.Fatalf("expected 8 mission buttons, got %d", len(btns))
 	}
 	var pauseBtn *touchButton
 	for i := range btns {

@@ -18,6 +18,7 @@ import (
 	"github.com/hajimehoshi/ebiten/v2/mobile"
 
 	"againrom/pkg/game"
+	"againrom/pkg/sim"
 	"againrom/pkg/ui"
 )
 
@@ -34,6 +35,8 @@ func Init(assetsDir, savesDir string) {
 		// Защита от iOS jetsam (OOM-вылетов на iPad с 4 ГБ RAM)
 		debug.SetGCPercent(75)
 		debug.SetMemoryLimit(768 << 20)
+		// По умолчанию включаем автоатаку видимых врагов на iOS/Android (можно переключать кнопкой в панели)
+		sim.SetAutoAttackVisible(true)
 		shell.configure(assetsDir, savesDir)
 		mobile.SetGame(shell)
 	})
