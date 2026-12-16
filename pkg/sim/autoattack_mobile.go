@@ -27,10 +27,18 @@ func (w *World) stepAutoAttackVisible() {
 		if e.HasTarget || (e.HasAttackTarget && !e.PursuitIdle) {
 			continue
 		}
-		// Автокаст заклинаний всегда имеет приоритет над автоатакой оружием:
-		// если у мага выбрано автозаклинание (AutoSpell), идёт каст или восстановление после каста
-		// (CastWait / AdmittedBookSpell), либо это маг без дальнобойного посоха — не перебиваем каст!
-		if e.AutoSpell != 0 || e.CastWait > 0 || e.AdmittedBookSpell != 0 || w.shortRangeMage(i) {
+		// Автокаст заклинаний имеет приоритет над автоатакой оружием, ПОКА ХВАТАЕТ МАНЫ:
+		// если у мага выбрано автозаклинание (AutoSpell) и маны достаточно для его каста —
+		// даём магу кастовать; когда мана закончилась — переходим на обычную автоатаку оружием/посохом!
+		if e.CastWait > 0 || e.AdmittedBookSpell != 0 {
+			continue
+		}
+		if e.AutoSpell != 0 {
+			if rule, ok := w.bookSpell(*e, uint32(e.AutoSpell)); ok && e.Mana >= rule.ManaCost {
+				continue
+			}
+		}
+		if w.shortRangeMage(i) {
 			continue
 		}
 		if e.PendingOrder.Kind != PendingNone || w.castHolds(i, waitCastAction) || w.stoneCursed(i) {
