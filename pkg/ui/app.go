@@ -1131,12 +1131,10 @@ func (a *App) Layout(outsideWidth, outsideHeight int) (int, int) {
 func (a *App) Update() error {
 	in := readAppInput(a.activeMissionKeys(), a.activePlayerKeys())
 	var onSpellbook func(x, y int) bool
-	if a.flow.viewer != nil && a.flow.mapShowing() {
+	if v := a.flow.viewer; v != nil && a.flow.mapShowing() {
 		onSpellbook = func(wx, wy int) bool {
-			if p, ok := a.place.WindowToFrameExtended(wx, wy); ok {
-				return a.flow.viewer.spellbookCaptures(p.X, p.Y)
-			}
-			return false
+			fx, fy := v.windowToFrame(wx, wy)
+			return v.spellbookCaptures(fx, fy)
 		}
 	}
 	applyMobileTouch(&in, a.winW, a.winH, onSpellbook)

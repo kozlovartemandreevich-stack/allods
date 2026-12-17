@@ -520,13 +520,12 @@ func applyMobileTouch(in *appInput, winW, winH int, onSpellbook func(x, y int) b
 		}
 
 		if m.activeOnSpellbook {
-			// Долгое нажатие на заклинание (>= 320мс без сильного сдвига) -> ПКМ (вкл/выкл автокаст)
+			// Долгое нажатие на заклинание (>= 280мс без сильного сдвига) -> ПКМ (вкл/выкл автокаст)
 			dist := math.Hypot(float64(m.lastX-m.startX), float64(m.lastY-m.startY))
-			if !m.longFired && dist < 18*m.uiScale() && time.Since(m.startTime) >= 320*time.Millisecond {
+			if !m.longFired && dist < 24*m.uiScale() && time.Since(m.startTime) >= 280*time.Millisecond {
 				m.longFired = true
 				m.setCursor(in, m.startX, m.startY)
 				in.SecondaryPressed = true
-				in.Viewer.SecondaryDown = true
 				m.pendingRMBRel = true
 			}
 			return

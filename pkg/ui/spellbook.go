@@ -691,6 +691,9 @@ func (v *Viewer) toggleAutocastAt(index int) {
 		return
 	}
 	owner, ok := v.SelectedUnit()
+	if !ok && isMobileOS() && v.spellbookHeld {
+		owner, ok = v.spellbookOwner, true
+	}
 	if !ok || !canArmAttack(v.sel, v.entities, v.localOwner) {
 		return
 	}
