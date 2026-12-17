@@ -11,7 +11,15 @@ import (
 // finished through its own panel, and a map opened from the list has no town to
 // return to.
 func (s *CampaignSession) canLeaveMission(n int, w *sim.World) bool {
-	return s != nil && s.Town != nil && (s.Town.Open() || s.partyItems(nil).departedTown()) && n > 0 && w != nil && w.Outcome() == sim.OutcomeUndecided
+	if s == nil || s.Town == nil || n <= 0 || w == nil || w.Outcome() != sim.OutcomeUndecided {
+		return false
+	}
+	// На iOS/Android разрешаем вернуться в город даже из загруженного сохранения миссии кампании
+	// (leaveLive корректно переносит отряд через carryMissionHome + retainReturnCity).
+	if HDCharacters() {
+		return true
+	}
+	return s.Town.Open() || s.partyItems(nil).departedTown()
 }
 
 // leaveMission answers a menu entry's request to leave mission ms without
