@@ -62,6 +62,11 @@ func TestMobileResetAndButtonLayout(t *testing.T) {
 	if pauseBtn.rect.Min.Y < mobileTouch.winH/2 || pauseBtn.rect.Max.X > mobileTouch.winW/3 {
 		t.Fatalf("pause button should be in bottom-left corner, got %v", pauseBtn.rect)
 	}
+	// Кнопки должны находиться выше нижней полосы инвентаря (~19% высоты экрана)
+	invTop := mobileTouch.winH - mobileTouch.winH*19/100
+	if pauseBtn.rect.Max.Y > invTop {
+		t.Fatalf("pause button overlaps bottom inventory bar: maxY=%d > invTop=%d", pauseBtn.rect.Max.Y, invTop)
+	}
 	if autoBtn.rect.Min.Y != pauseBtn.rect.Min.Y || autoBtn.rect.Min.X <= pauseBtn.rect.Max.X {
 		t.Fatalf("auto button should sit right next to pause button, pause=%v auto=%v", pauseBtn.rect, autoBtn.rect)
 	}

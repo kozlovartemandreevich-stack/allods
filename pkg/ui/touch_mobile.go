@@ -137,11 +137,15 @@ func (m *mobileTouchState) buttons() []touchButton {
 	}
 
 	// Круглые кнопки активной паузы и автоатаки в левом нижнем углу — доступны всегда на миссии
-	// (даже если верхняя панель свёрнута), с безопасным отступом от Home Bar iPadOS.
+	// (даже если верхняя панель свёрнута), приподняты выше нижней панели инвентаря/книги заклинаний (~19% высоты).
 	pauseSz := int(math.Round(56 * sc))
 	medGap := int(math.Round(12 * sc))
 	px := int(math.Round(20 * sc))
-	py := m.winH - pauseSz - int(math.Round(24 * sc))
+	bottomReserve := int(math.Round(float64(m.winH) * 0.22))
+	if minRes := int(math.Round(120 * sc)); bottomReserve < minRes {
+		bottomReserve = minRes
+	}
+	py := m.winH - pauseSz - bottomReserve
 	if py < padY+sz+gap {
 		py = padY + sz + gap
 	}
