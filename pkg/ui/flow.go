@@ -1337,6 +1337,21 @@ func (f *flow) finishContinuedMission() {
 	f.takeNoticeAction(NoticeVictory)
 }
 
+// returnToTownFromMission на iOS/Android позволяет отступить с незавершённой миссии
+// обратно в город (через встроенный NoticeAbandon / leaveMission, с сохранением состояния города).
+func (f *flow) returnToTownFromMission() {
+	if f.screen != ScreenGameMenu || f.menuBack != ScreenMap || f.advance == nil {
+		return
+	}
+	f.setMenuUp(false)
+	f.setScreen(ScreenMap)
+	f.menuPage = gameMenuRoot
+	f.menuList = nil
+	f.menuContext = GameMenuContext{}
+	f.clearMessage()
+	f.takeNoticeAction(NoticeAbandon)
+}
+
 // leaveMap drops everything the map screen was holding: the viewer, all five
 // seams, the command mode and the message.
 //

@@ -101,6 +101,18 @@ func (f *flow) menuRows() []gameMenuRow {
 	case gameMenuEndQuestConfirmation:
 		if f.menuContext.CampaignVictory {
 			rows := []gameMenuRow{{Label: f.words.MenuVictory, Fallback: 'V', Action: gameMenuVictory, Enabled: f.menuContext.VictoryAvailable}}
+			if isMobileOS() {
+				if f.menuContext.LeaveToTown {
+					raw := f.menuDisplayText("Вернуться в город")
+					if strings.ContainsRune(raw, '?') {
+						raw = f.menuDisplayText("Return to town")
+					}
+					label, width := f.fitMenuRowLabel(raw)
+					rows = append(rows, gameMenuRow{Label: label, Action: gameMenuReturnToTown, Enabled: true, Literal: true, Width: width})
+				} else {
+					rows = append(rows, gameMenuRow{Label: f.words.MenuChangeMap, Fallback: 'C', Action: gameMenuConfirmEndQuest, Enabled: true})
+				}
+			}
 			rows = append(rows, f.abandonRows()...)
 			return append(rows,
 				gameMenuRow{Label: f.words.MenuExitMain, Fallback: 'E', Action: gameMenuExitMain, Enabled: true},
@@ -529,6 +541,8 @@ func (f *flow) applyGameMenuAction(action gameMenuAction) {
 		f.clearMessage()
 	case gameMenuVictory:
 		f.finishContinuedMission()
+	case gameMenuReturnToTown:
+		f.returnToTownFromMission()
 	case gameMenuExitMain:
 		if f.leaveSession() {
 			return

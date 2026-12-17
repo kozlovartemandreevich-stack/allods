@@ -57,6 +57,7 @@ const (
 	gameMenuTestSound
 	gameMenuConfirmEndQuest
 	gameMenuVictory
+	gameMenuReturnToTown
 	gameMenuExitMain
 	gameMenuExitWindows
 	gameMenuSpeedDown
